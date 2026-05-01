@@ -14,6 +14,16 @@ data "aws_availability_zones" "available" {
   }
 }
 
+data "terraform_remote_state" "persistent" {
+  backend = "s3"
+  config = {
+    bucket       = "insta-factorio-terraform-state-ACCOUNT_ID"
+    key          = "persistent/terraform.tfstate"
+    region       = "us-west-2"
+    profile      = "terraform"
+  }
+}
+
 module "vpc" {
   source  = "terraform-aws-modules/vpc/aws"
   version = "~> 5.0"
@@ -26,11 +36,10 @@ module "vpc" {
   public_subnets  = [for k, v in local.azs : cidrsubnet(var.vpc_cidr, 8, k + 48)]
 
   enable_nat_gateway      = true
-  single_nat_gateway      = true # set to false for multi-AZ NAT HA
+  single_nat_gateway      = true
   enable_dns_hostnames    = true
   map_public_ip_on_launch = true
 
-  # Required tags for the AWS Load Balancer Controller to discover subnets
   public_subnet_tags = {
     "kubernetes.io/role/elb" = 1
   }
@@ -42,26 +51,32 @@ module "vpc" {
   tags = local.tags
 }
 
-resource "aws_s3_bucket" "saves" {
-  bucket = "${var.cluster_name}-saves-${var.region}"
-  tags   = local.tags
-}
+resource "aws_security_group" "gateway" {
+  name   = "${var.cluster_name}-gateway"
+  vpc_id = module.vpc.vpc_id
 
-resource "aws_s3_bucket_server_side_encryption_configuration" "saves" {
-  bucket = aws_s3_bucket.saves.id
-  rule {
-    apply_server_side_encryption_by_default {
-      sse_algorithm = "AES256"
-    }
+  ingress {
+    from_port   = 30000
+    to_port     = 40000
+    protocol    = "udp"
+    cidr_blocks = ["0.0.0.0/0"]
   }
-}
 
-resource "aws_s3_bucket_public_access_block" "saves" {
-  bucket                  = aws_s3_bucket.saves.id
-  block_public_acls       = true
-  block_public_policy     = true
-  ignore_public_acls      = true
-  restrict_public_buckets = true
+  egress {
+    from_port   = 30000
+    to_port     = 40000
+    protocol    = "udp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = [var.vpc_cidr]
+  }
+
+  tags = local.tags
 }
 
 module "eks" {
@@ -109,7 +124,7 @@ module "eks" {
       }
 
       iam_role_additional_policies = {
-        eip_associate = aws_iam_policy.eip_associate.arn
+        eip_associate = data.terraform_remote_state.persistent.outputs.eip_associate_policy_arn
       }
 
       vpc_security_group_ids = [aws_security_group.gateway.id]
@@ -120,46 +135,15 @@ module "eks" {
   tags = local.tags
 }
 
-data "aws_caller_identity" "current" {}
-
-resource "aws_iam_role" "cluster_admin" {
-  name = "ClusterAdmin"
-
-  assume_role_policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [{
-      Effect    = "Allow"
-      Principal = { AWS = "arn:aws:iam::${data.aws_caller_identity.current.account_id}:user/LocalAdmin" }
-      Action    = "sts:AssumeRole"
-    }]
-  })
-
-  tags = local.tags
-}
-
-resource "aws_iam_role_policy" "cluster_admin_eks" {
-  name = "EKSFullAccess"
-  role = aws_iam_role.cluster_admin.id
-
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [{
-      Effect   = "Allow"
-      Action   = "eks:*"
-      Resource = "*"
-    }]
-  })
-}
-
 resource "aws_eks_access_entry" "cluster_admin" {
   cluster_name  = module.eks.cluster_name
-  principal_arn = aws_iam_role.cluster_admin.arn
+  principal_arn = data.terraform_remote_state.persistent.outputs.cluster_admin_role_arn
   type          = "STANDARD"
 }
 
 resource "aws_eks_access_policy_association" "cluster_admin" {
   cluster_name  = module.eks.cluster_name
-  principal_arn = aws_iam_role.cluster_admin.arn
+  principal_arn = data.terraform_remote_state.persistent.outputs.cluster_admin_role_arn
   policy_arn    = "arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy"
 
   access_scope {
@@ -167,50 +151,20 @@ resource "aws_eks_access_policy_association" "cluster_admin" {
   }
 }
 
-resource "aws_iam_user" "eks_console_admin" {
-  name = "EKSConsoleAdmin"
-  tags = local.tags
-}
-
-resource "aws_iam_user_policy" "eks_console_admin" {
-  name = "EKSFullAccess"
-  user = aws_iam_user.eks_console_admin.name
-
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [{
-      Effect   = "Allow"
-      Action   = "eks:*"
-      Resource = "*"
-    }]
-  })
-}
-
 resource "aws_eks_access_entry" "eks_console_admin" {
   cluster_name  = module.eks.cluster_name
-  principal_arn = aws_iam_user.eks_console_admin.arn
+  principal_arn = data.terraform_remote_state.persistent.outputs.eks_console_admin_arn
   type          = "STANDARD"
 }
 
 resource "aws_eks_access_policy_association" "eks_console_admin" {
   cluster_name  = module.eks.cluster_name
-  principal_arn = aws_iam_user.eks_console_admin.arn
+  principal_arn = data.terraform_remote_state.persistent.outputs.eks_console_admin_arn
   policy_arn    = "arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy"
 
   access_scope {
     type = "cluster"
   }
-}
-
-resource "aws_ecr_repository" "factorio" {
-  name                 = "${var.cluster_name}/factorio"
-  image_tag_mutability = "MUTABLE"
-
-  image_scanning_configuration {
-    scan_on_push = true
-  }
-
-  tags = local.tags
 }
 
 resource "helm_release" "prometheus" {
@@ -230,17 +184,6 @@ resource "kubernetes_namespace" "factorio_sessions" {
   metadata {
     name = "factorio-sessions"
   }
-}
-
-resource "aws_ecr_repository" "server" {
-  name                 = "${var.cluster_name}/server"
-  image_tag_mutability = "MUTABLE"
-
-  image_scanning_configuration {
-    scan_on_push = true
-  }
-
-  tags = local.tags
 }
 
 resource "kubernetes_namespace" "insta_factorio" {
@@ -303,7 +246,7 @@ resource "kubernetes_deployment" "insta_factorio" {
         service_account_name = kubernetes_service_account.insta_factorio.metadata[0].name
         container {
           name  = "server"
-          image = "${aws_ecr_repository.server.repository_url}:latest"
+          image = "${data.terraform_remote_state.persistent.outputs.ecr_server_url}:latest"
           port {
             container_port = 8080
           }
@@ -317,63 +260,20 @@ resource "kubernetes_deployment" "insta_factorio" {
   }
 }
 
-resource "aws_security_group" "gateway" {
-  name   = "${var.cluster_name}-gateway"
-  vpc_id = module.vpc.vpc_id
-
-  ingress {
-    from_port   = 30000
-    to_port     = 40000
-    protocol    = "udp"
-    cidr_blocks = ["0.0.0.0/0"]
+resource "kubernetes_service" "insta_factorio" {
+  metadata {
+    name      = "insta-factorio"
+    namespace = kubernetes_namespace.insta_factorio.metadata[0].name
   }
-
-  egress {
-    from_port   = 30000
-    to_port     = 40000
-    protocol    = "udp"
-    cidr_blocks = ["0.0.0.0/0"]
+  spec {
+    type     = "LoadBalancer"
+    selector = { app = "server" }
+    port {
+      protocol    = "TCP"
+      port        = 80
+      target_port = 8080
+    }
   }
-
-  egress {
-    from_port   = 0
-    to_port     = 0
-    protocol    = "-1"
-    cidr_blocks = [var.vpc_cidr]
-  }
-
-  tags = local.tags
-}
-
-resource "aws_eip" "gateway" {
-  domain = "vpc"
-  tags   = local.tags
-}
-
-resource "aws_iam_policy" "eip_associate" {
-  name = "${var.cluster_name}-eip-associate"
-
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [{
-      Effect   = "Allow"
-      Action   = "ec2:AssociateAddress"
-      Resource = "*"
-    }]
-  })
-
-  tags = local.tags
-}
-
-resource "aws_ecr_repository" "gateway" {
-  name                 = "${var.cluster_name}/gateway"
-  image_tag_mutability = "MUTABLE"
-
-  image_scanning_configuration {
-    scan_on_push = true
-  }
-
-  tags = local.tags
 }
 
 resource "kubernetes_namespace" "insta_factorio_gateway" {
@@ -414,7 +314,7 @@ resource "kubernetes_daemonset" "eip_associate" {
           ]
           env {
             name  = "EIP_ALLOCATION_ID"
-            value = aws_eip.gateway.id
+            value = data.terraform_remote_state.persistent.outputs.eip_allocation_id
           }
           env {
             name  = "AWS_REGION"
@@ -450,7 +350,7 @@ resource "kubernetes_deployment" "gateway" {
         }
         container {
           name  = "gateway"
-          image = "${aws_ecr_repository.gateway.repository_url}:latest"
+          image = "${data.terraform_remote_state.persistent.outputs.ecr_gateway_url}:latest"
           env {
             name  = "PORT_RANGE_START"
             value = "30000"
@@ -476,22 +376,6 @@ resource "kubernetes_service" "gateway" {
       protocol    = "TCP"
       port        = 8081
       target_port = 8081
-    }
-  }
-}
-
-resource "kubernetes_service" "insta_factorio" {
-  metadata {
-    name      = "insta-factorio"
-    namespace = kubernetes_namespace.insta_factorio.metadata[0].name
-  }
-  spec {
-    type     = "LoadBalancer"
-    selector = { app = "server" }
-    port {
-      protocol    = "TCP"
-      port        = 80
-      target_port = 8080
     }
   }
 }

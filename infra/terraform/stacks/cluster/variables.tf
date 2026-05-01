@@ -13,24 +13,19 @@ variable "cluster_name" {
 variable "cluster_version" {
   description = "Kubernetes version"
   type        = string
-  default     = "1.34"
+  default     = "1.31"
 }
 
 variable "vpc_cidr" {
-  description = "CIDR block for the VPC"
+  description = "VPC CIDR block"
   type        = string
   default     = "10.0.0.0/16"
 }
 
 variable "node_instance_type" {
-  description = "EC2 instance type for managed node group"
+  description = "EC2 instance type for worker nodes"
   type        = string
   default     = "t3.medium"
-}
-
-variable "node_desired_size" {
-  type    = number
-  default = 2
 }
 
 variable "node_min_size" {
@@ -40,7 +35,12 @@ variable "node_min_size" {
 
 variable "node_max_size" {
   type    = number
-  default = 5
+  default = 3
+}
+
+variable "node_desired_size" {
+  type    = number
+  default = 1
 }
 
 variable "grafana_password" {
