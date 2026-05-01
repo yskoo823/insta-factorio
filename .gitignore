@@ -1,0 +1,16 @@
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.backup
+*.tfvars
+
+# Assets (binaries, saves, large files)
+assets/
+
+# macOS
+.DS_Store
+
+# Go
+*.test
+
+temp.txt
