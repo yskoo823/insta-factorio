@@ -33,7 +33,7 @@ type createSessionResponse struct {
 	Port      int    `json:"port"`
 }
 
-func CreateSession(client *kubernetes.Clientset, gatewayURL, savesBucket string) http.HandlerFunc {
+func CreateSession(client kubernetes.Interface, gatewayURL, savesBucket string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req createSessionRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -120,7 +120,7 @@ func CreateSession(client *kubernetes.Clientset, gatewayURL, savesBucket string)
 	}
 }
 
-func DeleteSession(client *kubernetes.Clientset, gatewayURL string) http.HandlerFunc {
+func DeleteSession(client kubernetes.Interface, gatewayURL string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		podName := fmt.Sprintf("factorio-session-%s", r.PathValue("name"))
 
@@ -151,7 +151,7 @@ type podTimings struct {
 	networkReadyMs int64
 }
 
-func waitForPodIP(ctx context.Context, client *kubernetes.Clientset, namespace, name string) (string, podTimings, error) {
+func waitForPodIP(ctx context.Context, client kubernetes.Interface, namespace, name string) (string, podTimings, error) {
 	watcher, err := client.CoreV1().Pods(namespace).Watch(ctx, metav1.ListOptions{
 		FieldSelector: fmt.Sprintf("metadata.name=%s", name),
 	})
@@ -247,7 +247,7 @@ func releaseFromGateway(ctx context.Context, gatewayURL string, port int) {
 	resp.Body.Close()
 }
 
-func annotatePodPort(ctx context.Context, client *kubernetes.Clientset, namespace, podName string, port int) error {
+func annotatePodPort(ctx context.Context, client kubernetes.Interface, namespace, podName string, port int) error {
 	pod, err := client.CoreV1().Pods(namespace).Get(ctx, podName, metav1.GetOptions{})
 	if err != nil {
 		return err
@@ -288,6 +288,15 @@ func buildPod(name, namespace, saveName, savesBucket string) *corev1.Pod {
 					Image: "ACCOUNT_ID.dkr.ecr.us-west-2.amazonaws.com/insta-factorio/factorio:latest",
 					VolumeMounts: []corev1.VolumeMount{
 						{Name: "saves", MountPath: "/factorio/saves"},
+					},
+					ReadinessProbe: &corev1.Probe{
+						ProbeHandler: corev1.ProbeHandler{
+							Exec: &corev1.ExecAction{
+								Command: []string{"sh", "-c", "grep -qi 8595 /proc/net/udp"},
+							},
+						},
+						InitialDelaySeconds: 1,
+						PeriodSeconds:       1,
 					},
 				},
 			},
