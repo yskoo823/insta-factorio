@@ -278,6 +278,19 @@ resource "kubernetes_service" "insta_factorio" {
   }
 }
 
+resource "kubernetes_config_map" "grafana_dashboard_create_session" {
+  metadata {
+    name      = "grafana-dashboard-create-session"
+    namespace = "monitoring"
+    labels = {
+      grafana_dashboard = "1"
+    }
+  }
+  data = {
+    "CreateSession-dashboard.json" = file("${path.module}/dashboards/CreateSession-dashboard.json")
+  }
+}
+
 resource "kubernetes_manifest" "insta_factorio_service_monitor" {
   manifest = {
     apiVersion = "monitoring.coreos.com/v1"
