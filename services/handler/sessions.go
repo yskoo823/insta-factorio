@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"time"
@@ -22,7 +23,8 @@ const (
 )
 
 type createSessionRequest struct {
-	Name string `json:"name"`
+	Name     string `json:"name"`
+	SaveName string `json:"save_name"`
 }
 
 type createSessionResponse struct {
@@ -31,7 +33,7 @@ type createSessionResponse struct {
 	Port      int    `json:"port"`
 }
 
-func CreateSession(client *kubernetes.Clientset, gatewayURL string) http.HandlerFunc {
+func CreateSession(client *kubernetes.Clientset, gatewayURL, savesBucket string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req createSessionRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -42,28 +44,35 @@ func CreateSession(client *kubernetes.Clientset, gatewayURL string) http.Handler
 			http.Error(w, "name is required", http.StatusBadRequest)
 			return
 		}
+		if req.SaveName == "" {
+			http.Error(w, "save_name is required", http.StatusBadRequest)
+			return
+		}
 
 		podName := fmt.Sprintf("factorio-session-%s", req.Name)
-		pod := buildPod(podName, namespace)
+		pod := buildPod(podName, namespace, req.SaveName, savesBucket)
 
 		start := time.Now()
+
 		t := time.Now()
 		if _, err := client.CoreV1().Pods(namespace).Create(r.Context(), pod, metav1.CreateOptions{}); err != nil {
 			http.Error(w, fmt.Sprintf("failed to create pod: %v", err), http.StatusInternalServerError)
 			return
 		}
+		createPodMs := time.Since(t).Milliseconds()
 		metrics.CreateSessionDuration.WithLabelValues("create_pod").Observe(time.Since(t).Seconds())
 
 		ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 		defer cancel()
 
 		t = time.Now()
-		podIP, err := waitForPodIP(ctx, client, namespace, podName)
+		podIP, podTimings, err := waitForPodIP(ctx, client, namespace, podName)
 		if err != nil {
 			client.CoreV1().Pods(namespace).Delete(context.Background(), podName, metav1.DeleteOptions{})
 			http.Error(w, fmt.Sprintf("pod did not get an IP: %v", err), http.StatusInternalServerError)
 			return
 		}
+		waitForPodIPMs := time.Since(t).Milliseconds()
 		metrics.CreateSessionDuration.WithLabelValues("wait_for_pod_ip").Observe(time.Since(t).Seconds())
 
 		t = time.Now()
@@ -73,6 +82,7 @@ func CreateSession(client *kubernetes.Clientset, gatewayURL string) http.Handler
 			http.Error(w, fmt.Sprintf("failed to register with gateway: %v", err), http.StatusInternalServerError)
 			return
 		}
+		registerGatewayMs := time.Since(t).Milliseconds()
 		metrics.CreateSessionDuration.WithLabelValues("register_with_gateway").Observe(time.Since(t).Seconds())
 
 		t = time.Now()
@@ -81,8 +91,24 @@ func CreateSession(client *kubernetes.Clientset, gatewayURL string) http.Handler
 			http.Error(w, fmt.Sprintf("failed to annotate pod: %v", err), http.StatusInternalServerError)
 			return
 		}
+		annotatePodMs := time.Since(t).Milliseconds()
 		metrics.CreateSessionDuration.WithLabelValues("annotate_pod").Observe(time.Since(t).Seconds())
+
+		totalMs := time.Since(start).Milliseconds()
 		metrics.CreateSessionDuration.WithLabelValues("total").Observe(time.Since(start).Seconds())
+
+		slog.Info("session created",
+			"session", req.Name,
+			"pod", podName,
+			"port", port,
+			"total_ms", totalMs,
+			"create_pod_ms", createPodMs,
+			"wait_for_pod_ip_ms", waitForPodIPMs,
+			"pod_scheduled_ms", podTimings.scheduledMs,
+			"pod_network_ready_ms", podTimings.networkReadyMs,
+			"register_gateway_ms", registerGatewayMs,
+			"annotate_pod_ms", annotatePodMs,
+		)
 
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)
@@ -120,24 +146,30 @@ func DeleteSession(client *kubernetes.Clientset, gatewayURL string) http.Handler
 	}
 }
 
-func waitForPodIP(ctx context.Context, client *kubernetes.Clientset, namespace, name string) (string, error) {
+type podTimings struct {
+	scheduledMs    int64
+	networkReadyMs int64
+}
+
+func waitForPodIP(ctx context.Context, client *kubernetes.Clientset, namespace, name string) (string, podTimings, error) {
 	watcher, err := client.CoreV1().Pods(namespace).Watch(ctx, metav1.ListOptions{
 		FieldSelector: fmt.Sprintf("metadata.name=%s", name),
 	})
 	if err != nil {
-		return "", err
+		return "", podTimings{}, err
 	}
 	defer watcher.Stop()
 
 	var scheduledAt *time.Time
+	var timings podTimings
 
 	for {
 		select {
 		case <-ctx.Done():
-			return "", ctx.Err()
+			return "", podTimings{}, ctx.Err()
 		case event, ok := <-watcher.ResultChan():
 			if !ok {
-				return "", fmt.Errorf("watch channel closed")
+				return "", podTimings{}, fmt.Errorf("watch channel closed")
 			}
 			pod, ok := event.Object.(*corev1.Pod)
 			if !ok {
@@ -148,15 +180,17 @@ func waitForPodIP(ctx context.Context, client *kubernetes.Clientset, namespace, 
 				if c.Type == corev1.PodScheduled && c.Status == corev1.ConditionTrue && scheduledAt == nil {
 					t := c.LastTransitionTime.Time
 					scheduledAt = &t
+					timings.scheduledMs = t.Sub(pod.CreationTimestamp.Time).Milliseconds()
 					metrics.CreateSessionDuration.WithLabelValues("pod_scheduled").Observe(t.Sub(pod.CreationTimestamp.Time).Seconds())
 				}
 				if c.Type == corev1.ContainersReady && c.Status == corev1.ConditionTrue && scheduledAt != nil {
+					timings.networkReadyMs = c.LastTransitionTime.Time.Sub(*scheduledAt).Milliseconds()
 					metrics.CreateSessionDuration.WithLabelValues("pod_network_ready").Observe(c.LastTransitionTime.Time.Sub(*scheduledAt).Seconds())
 				}
 			}
 
 			if pod.Status.PodIP != "" && isPodReady(pod) {
-				return pod.Status.PodIP, nil
+				return pod.Status.PodIP, timings, nil
 			}
 		}
 	}
@@ -226,7 +260,7 @@ func annotatePodPort(ctx context.Context, client *kubernetes.Clientset, namespac
 	return err
 }
 
-func buildPod(name, namespace string) *corev1.Pod {
+func buildPod(name, namespace, saveName, savesBucket string) *corev1.Pod {
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      name,
@@ -234,10 +268,33 @@ func buildPod(name, namespace string) *corev1.Pod {
 		},
 		Spec: corev1.PodSpec{
 			RestartPolicy: corev1.RestartPolicyNever,
+			InitContainers: []corev1.Container{
+				{
+					Name:  "fetch-save",
+					Image: "amazon/aws-cli:latest",
+					Command: []string{
+						"aws", "s3", "cp",
+						fmt.Sprintf("s3://%s/%s.zip", savesBucket, saveName),
+						"/factorio/saves/save.zip",
+					},
+					VolumeMounts: []corev1.VolumeMount{
+						{Name: "saves", MountPath: "/factorio/saves"},
+					},
+				},
+			},
 			Containers: []corev1.Container{
 				{
 					Name:  "factorio",
 					Image: "ACCOUNT_ID.dkr.ecr.us-west-2.amazonaws.com/insta-factorio/factorio:latest",
+					VolumeMounts: []corev1.VolumeMount{
+						{Name: "saves", MountPath: "/factorio/saves"},
+					},
+				},
+			},
+			Volumes: []corev1.Volume{
+				{
+					Name:         "saves",
+					VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
 				},
 			},
 		},

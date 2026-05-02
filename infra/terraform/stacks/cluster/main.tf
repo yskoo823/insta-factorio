@@ -110,6 +110,10 @@ module "eks" {
       min_size     = var.node_min_size
       max_size     = var.node_max_size
       desired_size = var.node_desired_size
+
+      iam_role_additional_policies = {
+        s3_saves_read = aws_iam_policy.s3_saves_read.arn
+      }
     }
 
     gateway = {
@@ -131,6 +135,24 @@ module "eks" {
       subnet_ids             = module.vpc.public_subnets
     }
   }
+
+  tags = local.tags
+}
+
+resource "aws_iam_policy" "s3_saves_read" {
+  name = "${var.cluster_name}-s3-saves-read"
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = ["s3:GetObject", "s3:ListBucket"]
+      Resource = [
+        "arn:aws:s3:::${data.terraform_remote_state.persistent.outputs.saves_bucket}",
+        "arn:aws:s3:::${data.terraform_remote_state.persistent.outputs.saves_bucket}/*",
+      ]
+    }]
+  })
 
   tags = local.tags
 }
@@ -177,6 +199,50 @@ resource "helm_release" "prometheus" {
   set {
     name  = "grafana.adminPassword"
     value = var.grafana_password
+  }
+}
+
+resource "kubernetes_config_map" "grafana_datasource_loki" {
+  metadata {
+    name      = "grafana-datasource-loki"
+    namespace = "monitoring"
+    labels = {
+      grafana_datasource = "1"
+    }
+  }
+  data = {
+    "loki.yaml" = <<-EOT
+      apiVersion: 1
+      datasources:
+        - name: Loki
+          type: loki
+          url: http://loki.monitoring.svc.cluster.local:3100
+          access: proxy
+          isDefault: false
+    EOT
+  }
+}
+
+resource "helm_release" "loki" {
+  name             = "loki"
+  repository       = "https://grafana.github.io/helm-charts"
+  chart            = "loki-stack"
+  namespace        = "monitoring"
+  create_namespace = true
+
+  set {
+    name  = "grafana.enabled"
+    value = "false"
+  }
+
+  set {
+    name  = "prometheus.enabled"
+    value = "false"
+  }
+
+  set {
+    name  = "loki.grafana.datasource.enabled"
+    value = "false"
   }
 }
 
@@ -228,6 +294,42 @@ resource "kubernetes_role_binding" "insta_factorio" {
   }
 }
 
+resource "kubernetes_daemonset" "image_puller" {
+  metadata {
+    name      = "image-puller"
+    namespace = kubernetes_namespace.insta_factorio.metadata[0].name
+  }
+  spec {
+    selector {
+      match_labels = { app = "image-puller" }
+    }
+    template {
+      metadata {
+        labels = { app = "image-puller" }
+      }
+      spec {
+        init_container {
+          name              = "pull-factorio"
+          image             = "${data.terraform_remote_state.persistent.outputs.ecr_factorio_url}:latest"
+          image_pull_policy = "Always"
+          command           = ["sh", "-c", "echo pulled"]
+        }
+        init_container {
+          name              = "pull-aws-cli"
+          image             = "amazon/aws-cli:latest"
+          image_pull_policy = "Always"
+          command           = ["sh", "-c", "echo pulled"]
+        }
+        container {
+          name    = "pause"
+          image   = "gcr.io/google-containers/pause:3.1"
+          command = ["sleep", "infinity"]
+        }
+      }
+    }
+  }
+}
+
 resource "kubernetes_deployment" "insta_factorio" {
   metadata {
     name      = "insta-factorio"
@@ -253,6 +355,10 @@ resource "kubernetes_deployment" "insta_factorio" {
           env {
             name  = "GATEWAY_URL"
             value = "http://gateway.insta-factorio-gateway.svc.cluster.local:8081"
+          }
+          env {
+            name  = "SAVES_BUCKET"
+            value = data.terraform_remote_state.persistent.outputs.saves_bucket
           }
         }
       }
@@ -315,6 +421,8 @@ resource "kubernetes_manifest" "insta_factorio_service_monitor" {
       }]
     }
   }
+
+  depends_on = [helm_release.prometheus]
 }
 
 resource "kubernetes_namespace" "insta_factorio_gateway" {

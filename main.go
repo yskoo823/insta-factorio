@@ -2,6 +2,7 @@ package main
 
 import (
 	"log"
+	"log/slog"
 	"net/http"
 	"os"
 
@@ -12,6 +13,8 @@ import (
 )
 
 func main() {
+	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
+
 	client, err := k8s.NewClient()
 	if err != nil {
 		log.Fatalf("failed to create kubernetes client: %v", err)
@@ -22,8 +25,13 @@ func main() {
 		gatewayURL = "http://gateway.insta-factorio-gateway.svc.cluster.local:8081"
 	}
 
+	savesBucket := os.Getenv("SAVES_BUCKET")
+	if savesBucket == "" {
+		log.Fatal("SAVES_BUCKET env var is required")
+	}
+
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /sessions", handler.CreateSession(client, gatewayURL))
+	mux.HandleFunc("POST /sessions", handler.CreateSession(client, gatewayURL, savesBucket))
 	mux.HandleFunc("DELETE /sessions/{name}", handler.DeleteSession(client, gatewayURL))
 	mux.Handle("GET /metrics", promhttp.Handler())
 
