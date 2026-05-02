@@ -241,7 +241,7 @@ resource "helm_release" "loki" {
   }
 
   set {
-    name  = "loki.grafana.datasource.enabled"
+    name  = "grafana.datasources.enabled"
     value = "false"
   }
 }
@@ -322,7 +322,7 @@ resource "kubernetes_daemonset" "image_puller" {
         }
         container {
           name    = "pause"
-          image   = "gcr.io/google-containers/pause:3.1"
+          image   = "amazon/aws-cli:latest"
           command = ["sleep", "infinity"]
         }
       }

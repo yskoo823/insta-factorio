@@ -46,5 +46,6 @@ variable "node_desired_size" {
 variable "grafana_password" {
   description = "Grafana admin password"
   type        = string
+  default     = "admin123"
   sensitive   = true
 }
