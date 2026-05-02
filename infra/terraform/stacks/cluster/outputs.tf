@@ -13,3 +13,7 @@ output "server_load_balancer" {
 output "gateway_eip" {
   value = data.terraform_remote_state.persistent.outputs.eip_public_ip
 }
+
+output "db_address" {
+  value = aws_db_instance.main.address
+}

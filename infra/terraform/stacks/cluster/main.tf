@@ -146,7 +146,7 @@ resource "aws_iam_policy" "s3_saves_read" {
     Version = "2012-10-17"
     Statement = [{
       Effect   = "Allow"
-      Action   = ["s3:GetObject", "s3:ListBucket"]
+      Action   = ["s3:GetObject", "s3:ListBucket", "s3:PutObject"]
       Resource = [
         "arn:aws:s3:::${data.terraform_remote_state.persistent.outputs.saves_bucket}",
         "arn:aws:s3:::${data.terraform_remote_state.persistent.outputs.saves_bucket}/*",
@@ -360,6 +360,10 @@ resource "kubernetes_deployment" "insta_factorio" {
             name  = "SAVES_BUCKET"
             value = data.terraform_remote_state.persistent.outputs.saves_bucket
           }
+          env {
+            name  = "DATABASE_URL"
+            value = "postgres://insta_factorio:${var.db_password}@${aws_db_instance.main.address}:5432/insta_factorio"
+          }
         }
       }
     }
@@ -475,6 +479,44 @@ resource "kubernetes_daemonset" "eip_associate" {
   }
 }
 
+resource "aws_security_group" "rds" {
+  name   = "${var.cluster_name}-rds"
+  vpc_id = module.vpc.vpc_id
+
+  ingress {
+    from_port       = 5432
+    to_port         = 5432
+    protocol        = "tcp"
+    security_groups = [module.eks.node_security_group_id]
+  }
+
+  tags = local.tags
+}
+
+resource "aws_db_subnet_group" "main" {
+  name       = var.cluster_name
+  subnet_ids = module.vpc.private_subnets
+  tags       = local.tags
+}
+
+resource "aws_db_instance" "main" {
+  identifier        = var.cluster_name
+  engine            = "postgres"
+  engine_version    = "16"
+  instance_class    = "db.t3.micro"
+  allocated_storage = 20
+
+  db_name  = "insta_factorio"
+  username = "insta_factorio"
+  password = var.db_password
+
+  db_subnet_group_name   = aws_db_subnet_group.main.name
+  vpc_security_group_ids = [aws_security_group.rds.id]
+
+  skip_final_snapshot = true
+  tags                = local.tags
+}
+
 resource "kubernetes_deployment" "gateway" {
   metadata {
     name      = "gateway"
@@ -525,6 +567,20 @@ resource "kubernetes_service" "gateway" {
       protocol    = "TCP"
       port        = 8081
       target_port = 8081
+    }
+  }
+}
+
+resource "kubernetes_pod" "rds_proxy" {
+  metadata {
+    name      = "rds-proxy"
+    namespace = kubernetes_namespace.insta_factorio.metadata[0].name
+  }
+  spec {
+    container {
+      name    = "socat"
+      image   = "alpine/socat"
+      command = ["socat", "TCP-LISTEN:5432,fork", "TCP:${aws_db_instance.main.address}:5432"]
     }
   }
 }

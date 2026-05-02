@@ -7,6 +7,7 @@ import (
 	"os"
 
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"github.com/yunseong/insta-factorio/db"
 	"github.com/yunseong/insta-factorio/k8s"
 	"github.com/yunseong/insta-factorio/services/handler"
 	_ "github.com/yunseong/insta-factorio/services/metrics"
@@ -30,9 +31,20 @@ func main() {
 		log.Fatal("SAVES_BUCKET env var is required")
 	}
 
+	databaseURL := os.Getenv("DATABASE_URL")
+	if databaseURL == "" {
+		log.Fatal("DATABASE_URL env var is required")
+	}
+
+	database, err := db.Open(databaseURL)
+	if err != nil {
+		log.Fatalf("failed to open database: %v", err)
+	}
+	defer database.Close()
+
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /sessions", handler.CreateSession(client, gatewayURL, savesBucket))
-	mux.HandleFunc("DELETE /sessions/{name}", handler.DeleteSession(client, gatewayURL))
+	mux.HandleFunc("POST /sessions", handler.CreateSession(client, gatewayURL, savesBucket, database))
+	mux.HandleFunc("DELETE /sessions/{name}", handler.DeleteSession(client, gatewayURL, database))
 	mux.Handle("GET /metrics", promhttp.Handler())
 
 	log.Println("listening on :8080")

@@ -3,6 +3,9 @@ package handler
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -33,7 +36,7 @@ type createSessionResponse struct {
 	Port      int    `json:"port"`
 }
 
-func CreateSession(client kubernetes.Interface, gatewayURL, savesBucket string) http.HandlerFunc {
+func CreateSession(client kubernetes.Interface, gatewayURL, savesBucket string, db *sql.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req createSessionRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -97,6 +100,13 @@ func CreateSession(client kubernetes.Interface, gatewayURL, savesBucket string) 
 		totalMs := time.Since(start).Milliseconds()
 		metrics.CreateSessionDuration.WithLabelValues("total").Observe(time.Since(start).Seconds())
 
+		if _, err := db.ExecContext(r.Context(),
+			`INSERT INTO sessions (pod_name) VALUES ($1)`, podName,
+		); err != nil {
+			http.Error(w, fmt.Sprintf("failed to record session: %v", err), http.StatusInternalServerError)
+			return
+		}
+
 		slog.Info("session created",
 			"session", req.Name,
 			"pod", podName,
@@ -120,7 +130,7 @@ func CreateSession(client kubernetes.Interface, gatewayURL, savesBucket string) 
 	}
 }
 
-func DeleteSession(client kubernetes.Interface, gatewayURL string) http.HandlerFunc {
+func DeleteSession(client kubernetes.Interface, gatewayURL string, db *sql.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		podName := fmt.Sprintf("factorio-session-%s", r.PathValue("name"))
 
@@ -141,6 +151,8 @@ func DeleteSession(client kubernetes.Interface, gatewayURL string) http.HandlerF
 			http.Error(w, fmt.Sprintf("failed to delete pod: %v", err), http.StatusInternalServerError)
 			return
 		}
+
+		db.ExecContext(r.Context(), `DELETE FROM sessions WHERE pod_name = $1`, podName)
 
 		w.WriteHeader(http.StatusNoContent)
 	}
@@ -261,13 +273,15 @@ func annotatePodPort(ctx context.Context, client kubernetes.Interface, namespace
 }
 
 func buildPod(name, namespace, saveName, savesBucket string) *corev1.Pod {
+	gracePeriod := int64(120)
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      name,
 			Namespace: namespace,
 		},
 		Spec: corev1.PodSpec{
-			RestartPolicy: corev1.RestartPolicyNever,
+			RestartPolicy:                 corev1.RestartPolicyNever,
+			TerminationGracePeriodSeconds: &gracePeriod,
 			InitContainers: []corev1.Container{
 				{
 					Name:  "fetch-save",
@@ -284,8 +298,14 @@ func buildPod(name, namespace, saveName, savesBucket string) *corev1.Pod {
 			},
 			Containers: []corev1.Container{
 				{
-					Name:  "factorio",
-					Image: "ACCOUNT_ID.dkr.ecr.us-west-2.amazonaws.com/insta-factorio/factorio:latest",
+					Name:    "factorio",
+					Image:   "ACCOUNT_ID.dkr.ecr.us-west-2.amazonaws.com/insta-factorio/factorio:latest",
+					Command: []string{"/factorio-session-wrapper"},
+					Env: []corev1.EnvVar{
+						{Name: "SAVES_BUCKET", Value: savesBucket},
+						{Name: "SAVE_NAME", Value: saveName},
+						{Name: "AWS_REGION", Value: "us-west-2"},
+					},
 					VolumeMounts: []corev1.VolumeMount{
 						{Name: "saves", MountPath: "/factorio/saves"},
 					},
@@ -308,4 +328,12 @@ func buildPod(name, namespace, saveName, savesBucket string) *corev1.Pod {
 			},
 		},
 	}
+}
+
+func generatePassword() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
 }

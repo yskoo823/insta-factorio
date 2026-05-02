@@ -1,8 +1,11 @@
 #!/bin/bash
 
+aws ecr get-login-password --region us-west-2 --profile terraform \
+  | docker login --username AWS --password-stdin \
+    ACCOUNT_ID.dkr.ecr.us-west-2.amazonaws.com &&
 docker buildx build \
   --platform linux/amd64 \
-  -f assets/Dockerfile \
+  -f factorio/Dockerfile \
   -t ACCOUNT_ID.dkr.ecr.us-west-2.amazonaws.com/insta-factorio/factorio:latest \
   --push \
-  assets/
+  .

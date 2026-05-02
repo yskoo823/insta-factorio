@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	sqlmock "github.com/DATA-DOG/go-sqlmock"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/watch"
@@ -67,7 +68,16 @@ func TestCreateSession(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 
-	CreateSession(fakeClient, gateway.URL, "test-bucket")(w, req)
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("failed to create sqlmock: %v", err)
+	}
+	defer db.Close()
+	mock.ExpectExec("INSERT INTO sessions").
+		WithArgs("factorio-session-test").
+		WillReturnResult(sqlmock.NewResult(1, 1))
+
+	CreateSession(fakeClient, gateway.URL, "test-bucket", db)(w, req)
 
 	if w.Code != http.StatusCreated {
 		t.Fatalf("expected 201, got %d", w.Code)
