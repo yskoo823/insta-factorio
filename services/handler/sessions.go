@@ -116,6 +116,9 @@ func CreateSession(client kubernetes.Interface, gatewayURL, savesBucket string, 
 			"wait_for_pod_ip_ms", waitForPodIPMs,
 			"pod_scheduled_ms", podTimings.scheduledMs,
 			"pod_network_ready_ms", podTimings.networkReadyMs,
+			"init_container_ms", podTimings.initContainerMs,
+			"container_start_ms", podTimings.containerStartMs,
+			"readiness_ms", podTimings.readinessMs,
 			"register_gateway_ms", registerGatewayMs,
 			"annotate_pod_ms", annotatePodMs,
 		)
@@ -159,8 +162,11 @@ func DeleteSession(client kubernetes.Interface, gatewayURL string, db *sql.DB) h
 }
 
 type podTimings struct {
-	scheduledMs    int64
-	networkReadyMs int64
+	scheduledMs      int64
+	initContainerMs  int64
+	containerStartMs int64
+	readinessMs      int64
+	networkReadyMs   int64
 }
 
 func waitForPodIP(ctx context.Context, client kubernetes.Interface, namespace, name string) (string, podTimings, error) {
@@ -173,6 +179,9 @@ func waitForPodIP(ctx context.Context, client kubernetes.Interface, namespace, n
 	defer watcher.Stop()
 
 	var scheduledAt *time.Time
+	var initFinishedAt *time.Time
+	var containerStartedAt *time.Time
+	var containersReadyAt *time.Time
 	var timings podTimings
 
 	for {
@@ -195,10 +204,36 @@ func waitForPodIP(ctx context.Context, client kubernetes.Interface, namespace, n
 					timings.scheduledMs = t.Sub(pod.CreationTimestamp.Time).Milliseconds()
 					metrics.CreateSessionDuration.WithLabelValues("pod_scheduled").Observe(t.Sub(pod.CreationTimestamp.Time).Seconds())
 				}
-				if c.Type == corev1.ContainersReady && c.Status == corev1.ConditionTrue && scheduledAt != nil {
-					timings.networkReadyMs = c.LastTransitionTime.Time.Sub(*scheduledAt).Milliseconds()
-					metrics.CreateSessionDuration.WithLabelValues("pod_network_ready").Observe(c.LastTransitionTime.Time.Sub(*scheduledAt).Seconds())
+				if c.Type == corev1.ContainersReady && c.Status == corev1.ConditionTrue && containersReadyAt == nil && scheduledAt != nil {
+					t := c.LastTransitionTime.Time
+					containersReadyAt = &t
+					timings.networkReadyMs = t.Sub(*scheduledAt).Milliseconds()
+					metrics.CreateSessionDuration.WithLabelValues("pod_network_ready").Observe(t.Sub(*scheduledAt).Seconds())
 				}
+			}
+
+			if scheduledAt != nil && initFinishedAt == nil && len(pod.Status.InitContainerStatuses) > 0 {
+				if s := pod.Status.InitContainerStatuses[0]; s.State.Terminated != nil {
+					t := s.State.Terminated.FinishedAt.Time
+					initFinishedAt = &t
+					timings.initContainerMs = t.Sub(*scheduledAt).Milliseconds()
+					metrics.CreateSessionDuration.WithLabelValues("init_container").Observe(t.Sub(*scheduledAt).Seconds())
+				}
+			}
+
+			if initFinishedAt != nil && containerStartedAt == nil && len(pod.Status.ContainerStatuses) > 0 {
+				if s := pod.Status.ContainerStatuses[0]; s.State.Running != nil {
+					t := s.State.Running.StartedAt.Time
+					containerStartedAt = &t
+					timings.containerStartMs = t.Sub(*initFinishedAt).Milliseconds()
+					metrics.CreateSessionDuration.WithLabelValues("container_start").Observe(t.Sub(*initFinishedAt).Seconds())
+				}
+			}
+
+			// compute readiness after both containersReadyAt and containerStartedAt are known
+			if containersReadyAt != nil && containerStartedAt != nil && timings.readinessMs == 0 {
+				timings.readinessMs = containersReadyAt.Sub(*containerStartedAt).Milliseconds()
+				metrics.CreateSessionDuration.WithLabelValues("readiness").Observe(containersReadyAt.Sub(*containerStartedAt).Seconds())
 			}
 
 			if pod.Status.PodIP != "" && isPodReady(pod) {

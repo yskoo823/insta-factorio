@@ -3,12 +3,14 @@ package handler
 import (
 	"bytes"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
 	sqlmock "github.com/DATA-DOG/go-sqlmock"
+	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/watch"
@@ -17,6 +19,15 @@ import (
 )
 
 func TestCreateSession(t *testing.T) {
+	// Capture slog output
+	var logBuf bytes.Buffer
+	orig := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logBuf, nil)))
+	t.Cleanup(func() { slog.SetDefault(orig) })
+
+	// Record metric counts before
+	metricsBefore := gatherHistogramCounts(t)
+
 	fakeClient := fake.NewSimpleClientset()
 
 	watcher := watch.NewFake()
@@ -44,6 +55,24 @@ func TestCreateSession(t *testing.T) {
 			},
 			Status: corev1.PodStatus{
 				PodIP: "10.0.0.1",
+				InitContainerStatuses: []corev1.ContainerStatus{
+					{
+						State: corev1.ContainerState{
+							Terminated: &corev1.ContainerStateTerminated{
+								FinishedAt: now,
+							},
+						},
+					},
+				},
+				ContainerStatuses: []corev1.ContainerStatus{
+					{
+						State: corev1.ContainerState{
+							Running: &corev1.ContainerStateRunning{
+								StartedAt: now,
+							},
+						},
+					},
+				},
 				Conditions: []corev1.PodCondition{
 					{
 						Type:               corev1.PodScheduled,
@@ -80,10 +109,10 @@ func TestCreateSession(t *testing.T) {
 	CreateSession(fakeClient, gateway.URL, "test-bucket", db)(w, req)
 
 	if w.Code != http.StatusCreated {
-		t.Fatalf("expected 201, got %d", w.Code)
+		t.Fatalf("expected 201, got %d: %s", w.Code, w.Body.String())
 	}
 
-	// verify pod was created with expected values
+	// Verify pod was created with expected values
 	actions := fakeClient.Actions()
 	var createAction k8stesting.CreateAction
 	for _, a := range actions {
@@ -95,7 +124,6 @@ func TestCreateSession(t *testing.T) {
 	if createAction == nil {
 		t.Fatal("expected pod create action")
 	}
-
 	pod := createAction.GetObject().(*corev1.Pod)
 	if pod.Namespace != namespace {
 		t.Errorf("expected namespace %q, got %q", namespace, pod.Namespace)
@@ -110,7 +138,7 @@ func TestCreateSession(t *testing.T) {
 		t.Errorf("expected init container name %q, got %q", "fetch-save", pod.Spec.InitContainers[0].Name)
 	}
 
-	// verify gateway was called with expected values
+	// Verify gateway was called with expected values
 	if gatewayReq.PodIP != "10.0.0.1" {
 		t.Errorf("expected gateway pod_ip %q, got %q", "10.0.0.1", gatewayReq.PodIP)
 	}
@@ -119,11 +147,61 @@ func TestCreateSession(t *testing.T) {
 	}
 
 	var resp struct {
-		PodName string `json:"pod_name"`
-		Port    int    `json:"port"`
+		Port int `json:"port"`
 	}
 	json.NewDecoder(w.Body).Decode(&resp)
 	if resp.Port != 30000 {
 		t.Errorf("expected port 30000, got %d", resp.Port)
 	}
+
+	// Verify structured log fields
+	var logEntry map[string]any
+	if err := json.Unmarshal(logBuf.Bytes(), &logEntry); err != nil {
+		t.Fatalf("failed to parse log output: %v", err)
+	}
+	for _, field := range []string{
+		"total_ms", "create_pod_ms", "wait_for_pod_ip_ms",
+		"pod_scheduled_ms", "pod_network_ready_ms",
+		"init_container_ms", "container_start_ms", "readiness_ms",
+		"register_gateway_ms", "annotate_pod_ms",
+	} {
+		if _, ok := logEntry[field]; !ok {
+			t.Errorf("log missing field %q", field)
+		}
+	}
+
+	// Verify metrics were observed for each step
+	metricsAfter := gatherHistogramCounts(t)
+	for _, step := range []string{
+		"create_pod", "wait_for_pod_ip",
+		"pod_scheduled", "pod_network_ready",
+		"init_container", "container_start", "readiness",
+		"register_with_gateway", "annotate_pod", "total",
+	} {
+		if metricsAfter[step] <= metricsBefore[step] {
+			t.Errorf("expected metric observation for step %q", step)
+		}
+	}
+}
+
+func gatherHistogramCounts(t *testing.T) map[string]uint64 {
+	t.Helper()
+	counts := map[string]uint64{}
+	mfs, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		t.Fatalf("failed to gather metrics: %v", err)
+	}
+	for _, mf := range mfs {
+		if mf.GetName() != "create_session_duration_seconds" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			for _, lp := range m.GetLabel() {
+				if lp.GetName() == "step" {
+					counts[lp.GetValue()] = m.GetHistogram().GetSampleCount()
+				}
+			}
+		}
+	}
+	return counts
 }
