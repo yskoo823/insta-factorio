@@ -46,6 +46,7 @@ func CreateSession(client *kubernetes.Clientset, gatewayURL string) http.Handler
 		podName := fmt.Sprintf("factorio-session-%s", req.Name)
 		pod := buildPod(podName, namespace)
 
+		start := time.Now()
 		t := time.Now()
 		if _, err := client.CoreV1().Pods(namespace).Create(r.Context(), pod, metav1.CreateOptions{}); err != nil {
 			http.Error(w, fmt.Sprintf("failed to create pod: %v", err), http.StatusInternalServerError)
@@ -81,6 +82,7 @@ func CreateSession(client *kubernetes.Clientset, gatewayURL string) http.Handler
 			return
 		}
 		metrics.CreateSessionDuration.WithLabelValues("annotate_pod").Observe(time.Since(t).Seconds())
+		metrics.CreateSessionDuration.WithLabelValues("total").Observe(time.Since(start).Seconds())
 
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)
@@ -119,20 +121,54 @@ func DeleteSession(client *kubernetes.Clientset, gatewayURL string) http.Handler
 }
 
 func waitForPodIP(ctx context.Context, client *kubernetes.Clientset, namespace, name string) (string, error) {
+	watcher, err := client.CoreV1().Pods(namespace).Watch(ctx, metav1.ListOptions{
+		FieldSelector: fmt.Sprintf("metadata.name=%s", name),
+	})
+	if err != nil {
+		return "", err
+	}
+	defer watcher.Stop()
+
+	var scheduledAt *time.Time
+
 	for {
-		pod, err := client.CoreV1().Pods(namespace).Get(ctx, name, metav1.GetOptions{})
-		if err != nil {
-			return "", err
-		}
-		if pod.Status.PodIP != "" {
-			return pod.Status.PodIP, nil
-		}
 		select {
 		case <-ctx.Done():
 			return "", ctx.Err()
-		case <-time.After(2 * time.Second):
+		case event, ok := <-watcher.ResultChan():
+			if !ok {
+				return "", fmt.Errorf("watch channel closed")
+			}
+			pod, ok := event.Object.(*corev1.Pod)
+			if !ok {
+				continue
+			}
+
+			for _, c := range pod.Status.Conditions {
+				if c.Type == corev1.PodScheduled && c.Status == corev1.ConditionTrue && scheduledAt == nil {
+					t := c.LastTransitionTime.Time
+					scheduledAt = &t
+					metrics.CreateSessionDuration.WithLabelValues("pod_scheduled").Observe(t.Sub(pod.CreationTimestamp.Time).Seconds())
+				}
+				if c.Type == corev1.ContainersReady && c.Status == corev1.ConditionTrue && scheduledAt != nil {
+					metrics.CreateSessionDuration.WithLabelValues("pod_network_ready").Observe(c.LastTransitionTime.Time.Sub(*scheduledAt).Seconds())
+				}
+			}
+
+			if pod.Status.PodIP != "" && isPodReady(pod) {
+				return pod.Status.PodIP, nil
+			}
 		}
 	}
+}
+
+func isPodReady(pod *corev1.Pod) bool {
+	for _, c := range pod.Status.Conditions {
+		if c.Type == corev1.ContainersReady && c.Status == corev1.ConditionTrue {
+			return true
+		}
+	}
+	return false
 }
 
 func registerWithGateway(ctx context.Context, gatewayURL, podIP string, podPort int) (int, error) {

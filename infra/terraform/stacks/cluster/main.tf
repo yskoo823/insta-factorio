@@ -207,7 +207,7 @@ resource "kubernetes_role" "insta_factorio" {
   rule {
     api_groups = [""]
     resources  = ["pods"]
-    verbs      = ["create", "delete", "get", "update"]
+    verbs      = ["create", "delete", "get", "list", "update", "watch"]
   }
 }
 
