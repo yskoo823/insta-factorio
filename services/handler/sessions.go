@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/yunseong/insta-factorio/services/metrics"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
@@ -45,33 +46,41 @@ func CreateSession(client *kubernetes.Clientset, gatewayURL string) http.Handler
 		podName := fmt.Sprintf("factorio-session-%s", req.Name)
 		pod := buildPod(podName, namespace)
 
+		t := time.Now()
 		if _, err := client.CoreV1().Pods(namespace).Create(r.Context(), pod, metav1.CreateOptions{}); err != nil {
 			http.Error(w, fmt.Sprintf("failed to create pod: %v", err), http.StatusInternalServerError)
 			return
 		}
+		metrics.CreateSessionDuration.WithLabelValues("create_pod").Observe(time.Since(t).Seconds())
 
 		ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 		defer cancel()
 
+		t = time.Now()
 		podIP, err := waitForPodIP(ctx, client, namespace, podName)
 		if err != nil {
 			client.CoreV1().Pods(namespace).Delete(context.Background(), podName, metav1.DeleteOptions{})
 			http.Error(w, fmt.Sprintf("pod did not get an IP: %v", err), http.StatusInternalServerError)
 			return
 		}
+		metrics.CreateSessionDuration.WithLabelValues("wait_for_pod_ip").Observe(time.Since(t).Seconds())
 
+		t = time.Now()
 		port, err := registerWithGateway(ctx, gatewayURL, podIP, podPort)
 		if err != nil {
 			client.CoreV1().Pods(namespace).Delete(context.Background(), podName, metav1.DeleteOptions{})
 			http.Error(w, fmt.Sprintf("failed to register with gateway: %v", err), http.StatusInternalServerError)
 			return
 		}
+		metrics.CreateSessionDuration.WithLabelValues("register_with_gateway").Observe(time.Since(t).Seconds())
 
+		t = time.Now()
 		if err := annotatePodPort(ctx, client, namespace, podName, port); err != nil {
 			client.CoreV1().Pods(namespace).Delete(context.Background(), podName, metav1.DeleteOptions{})
 			http.Error(w, fmt.Sprintf("failed to annotate pod: %v", err), http.StatusInternalServerError)
 			return
 		}
+		metrics.CreateSessionDuration.WithLabelValues("annotate_pod").Observe(time.Since(t).Seconds())
 
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)

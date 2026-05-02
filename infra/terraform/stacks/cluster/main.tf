@@ -264,14 +264,42 @@ resource "kubernetes_service" "insta_factorio" {
   metadata {
     name      = "insta-factorio"
     namespace = kubernetes_namespace.insta_factorio.metadata[0].name
+    labels    = { app = "server" }
   }
   spec {
     type     = "LoadBalancer"
     selector = { app = "server" }
     port {
+      name        = "http"
       protocol    = "TCP"
       port        = 80
       target_port = 8080
+    }
+  }
+}
+
+resource "kubernetes_manifest" "insta_factorio_service_monitor" {
+  manifest = {
+    apiVersion = "monitoring.coreos.com/v1"
+    kind       = "ServiceMonitor"
+    metadata = {
+      name      = "insta-factorio"
+      namespace = "monitoring"
+      labels = {
+        release = "prometheus"
+      }
+    }
+    spec = {
+      namespaceSelector = {
+        matchNames = ["insta-factorio"]
+      }
+      selector = {
+        matchLabels = { app = "server" }
+      }
+      endpoints = [{
+        port = "http"
+        path = "/metrics"
+      }]
     }
   }
 }

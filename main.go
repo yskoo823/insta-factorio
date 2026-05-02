@@ -5,8 +5,10 @@ import (
 	"net/http"
 	"os"
 
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/yunseong/insta-factorio/k8s"
 	"github.com/yunseong/insta-factorio/services/handler"
+	_ "github.com/yunseong/insta-factorio/services/metrics"
 )
 
 func main() {
@@ -23,6 +25,7 @@ func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /sessions", handler.CreateSession(client, gatewayURL))
 	mux.HandleFunc("DELETE /sessions/{name}", handler.DeleteSession(client, gatewayURL))
+	mux.Handle("GET /metrics", promhttp.Handler())
 
 	log.Println("listening on :8080")
 	log.Fatal(http.ListenAndServe(":8080", mux))
