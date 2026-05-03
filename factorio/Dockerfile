@@ -3,7 +3,7 @@ WORKDIR /app
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o factorio-session-wrapper ./cmd/factorio-session-wrapper
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o factorio-session-wrapper ./factorio/wrapper
 
 FROM amazonlinux:2023
 RUN dnf install -y tar xz && dnf clean all

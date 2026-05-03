@@ -139,6 +139,14 @@ module "eks" {
   tags = local.tags
 }
 
+resource "aws_vpc_endpoint" "s3" {
+  vpc_id            = module.vpc.vpc_id
+  service_name      = "com.amazonaws.${var.region}.s3"
+  vpc_endpoint_type = "Gateway"
+  route_table_ids   = module.vpc.private_route_table_ids
+  tags              = local.tags
+}
+
 resource "aws_iam_policy" "s3_saves_read" {
   name = "${var.cluster_name}-s3-saves-read"
 
@@ -157,6 +165,18 @@ resource "aws_iam_policy" "s3_saves_read" {
   tags = local.tags
 }
 
+data "aws_caller_identity" "current" {}
+
+resource "aws_eks_access_policy_association" "terraform_role" {
+  cluster_name  = module.eks.cluster_name
+  principal_arn = "arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/TerraformRole"
+  policy_arn    = "arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy"
+
+  access_scope {
+    type = "cluster"
+  }
+}
+
 resource "aws_eks_access_entry" "cluster_admin" {
   cluster_name  = module.eks.cluster_name
   principal_arn = data.terraform_remote_state.persistent.outputs.cluster_admin_role_arn
@@ -166,22 +186,6 @@ resource "aws_eks_access_entry" "cluster_admin" {
 resource "aws_eks_access_policy_association" "cluster_admin" {
   cluster_name  = module.eks.cluster_name
   principal_arn = data.terraform_remote_state.persistent.outputs.cluster_admin_role_arn
-  policy_arn    = "arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy"
-
-  access_scope {
-    type = "cluster"
-  }
-}
-
-resource "aws_eks_access_entry" "eks_console_admin" {
-  cluster_name  = module.eks.cluster_name
-  principal_arn = data.terraform_remote_state.persistent.outputs.eks_console_admin_arn
-  type          = "STANDARD"
-}
-
-resource "aws_eks_access_policy_association" "eks_console_admin" {
-  cluster_name  = module.eks.cluster_name
-  principal_arn = data.terraform_remote_state.persistent.outputs.eks_console_admin_arn
   policy_arn    = "arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy"
 
   access_scope {
@@ -199,6 +203,32 @@ resource "helm_release" "prometheus" {
   set {
     name  = "grafana.adminPassword"
     value = var.grafana_password
+  }
+
+  set {
+    name  = "grafana.sidecar.datasources.defaultDatasourceEnabled"
+    value = "false"
+  }
+}
+
+resource "kubernetes_config_map" "grafana_datasource_prometheus" {
+  metadata {
+    name      = "grafana-datasource-prometheus"
+    namespace = "monitoring"
+    labels = {
+      grafana_datasource = "1"
+    }
+  }
+  data = {
+    "prometheus.yaml" = <<-EOT
+      apiVersion: 1
+      datasources:
+        - name: Prometheus
+          type: prometheus
+          url: http://prometheus-kube-prometheus-prometheus.monitoring.svc.cluster.local:9090
+          access: proxy
+          isDefault: true
+    EOT
   }
 }
 
@@ -241,7 +271,7 @@ resource "helm_release" "loki" {
   }
 
   set {
-    name  = "grafana.datasources.enabled"
+    name  = "grafana.sidecar.datasources.enabled"
     value = "false"
   }
 }
@@ -314,15 +344,9 @@ resource "kubernetes_daemonset" "image_puller" {
           image_pull_policy = "Always"
           command           = ["sh", "-c", "echo pulled"]
         }
-        init_container {
-          name              = "pull-aws-cli"
-          image             = "amazon/aws-cli:latest"
-          image_pull_policy = "Always"
-          command           = ["sh", "-c", "echo pulled"]
-        }
         container {
           name    = "pause"
-          image   = "amazon/aws-cli:latest"
+          image   = "${data.terraform_remote_state.persistent.outputs.ecr_factorio_url}:latest"
           command = ["sleep", "infinity"]
         }
       }
@@ -388,6 +412,18 @@ resource "kubernetes_service" "insta_factorio" {
   }
 }
 
+resource "null_resource" "service_monitor" {
+  triggers = {
+    manifest = filesha256("${path.module}/service-monitor.yaml")
+  }
+
+  provisioner "local-exec" {
+    command = "kubectl apply -f ${path.module}/service-monitor.yaml"
+  }
+
+  depends_on = [helm_release.prometheus]
+}
+
 resource "kubernetes_config_map" "grafana_dashboard_create_session" {
   metadata {
     name      = "grafana-dashboard-create-session"
@@ -401,33 +437,6 @@ resource "kubernetes_config_map" "grafana_dashboard_create_session" {
   }
 }
 
-resource "kubernetes_manifest" "insta_factorio_service_monitor" {
-  manifest = {
-    apiVersion = "monitoring.coreos.com/v1"
-    kind       = "ServiceMonitor"
-    metadata = {
-      name      = "insta-factorio"
-      namespace = "monitoring"
-      labels = {
-        release = "prometheus"
-      }
-    }
-    spec = {
-      namespaceSelector = {
-        matchNames = ["insta-factorio"]
-      }
-      selector = {
-        matchLabels = { app = "server" }
-      }
-      endpoints = [{
-        port = "http"
-        path = "/metrics"
-      }]
-    }
-  }
-
-  depends_on = [helm_release.prometheus]
-}
 
 resource "kubernetes_namespace" "insta_factorio_gateway" {
   metadata {
