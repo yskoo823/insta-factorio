@@ -55,15 +55,6 @@ func TestCreateSession(t *testing.T) {
 			},
 			Status: corev1.PodStatus{
 				PodIP: "10.0.0.1",
-				InitContainerStatuses: []corev1.ContainerStatus{
-					{
-						State: corev1.ContainerState{
-							Terminated: &corev1.ContainerStateTerminated{
-								FinishedAt: now,
-							},
-						},
-					},
-				},
 				ContainerStatuses: []corev1.ContainerStatus{
 					{
 						State: corev1.ContainerState{
@@ -80,7 +71,7 @@ func TestCreateSession(t *testing.T) {
 						LastTransitionTime: now,
 					},
 					{
-						Type:               corev1.ContainersReady,
+						Type:               corev1.PodConditionType(readinessGateCondition),
 						Status:             corev1.ConditionTrue,
 						LastTransitionTime: now,
 					},
@@ -131,11 +122,20 @@ func TestCreateSession(t *testing.T) {
 	if pod.Name != "factorio-session-test" {
 		t.Errorf("expected pod name %q, got %q", "factorio-session-test", pod.Name)
 	}
-	if len(pod.Spec.InitContainers) == 0 {
-		t.Fatal("expected init container")
+	if pod.Spec.ServiceAccountName != sessionServiceAccount {
+		t.Errorf("expected service account %q, got %q", sessionServiceAccount, pod.Spec.ServiceAccountName)
 	}
-	if pod.Spec.InitContainers[0].Name != "fetch-save" {
-		t.Errorf("expected init container name %q, got %q", "fetch-save", pod.Spec.InitContainers[0].Name)
+	if len(pod.Spec.ReadinessGates) != 1 || string(pod.Spec.ReadinessGates[0].ConditionType) != readinessGateCondition {
+		t.Errorf("expected readiness gate %q, got %+v", readinessGateCondition, pod.Spec.ReadinessGates)
+	}
+	envNames := map[string]bool{}
+	for _, e := range pod.Spec.Containers[0].Env {
+		envNames[e.Name] = true
+	}
+	for _, name := range []string{"POD_NAME", "POD_NAMESPACE", "SAVES_BUCKET", "SAVE_NAME"} {
+		if !envNames[name] {
+			t.Errorf("expected container env %q", name)
+		}
 	}
 
 	// Verify gateway was called with expected values
@@ -160,9 +160,8 @@ func TestCreateSession(t *testing.T) {
 		t.Fatalf("failed to parse log output: %v", err)
 	}
 	for _, field := range []string{
-		"total_ms", "create_pod_ms", "wait_for_pod_ip_ms",
-		"pod_scheduled_ms", "pod_network_ready_ms",
-		"init_container_ms", "container_start_ms", "readiness_ms",
+		"total_ms", "create_pod_ms", "wait_for_ready_ms",
+		"pod_scheduled_ms", "container_start_ms", "readiness_ms",
 		"register_gateway_ms", "annotate_pod_ms",
 	} {
 		if _, ok := logEntry[field]; !ok {
@@ -173,9 +172,8 @@ func TestCreateSession(t *testing.T) {
 	// Verify metrics were observed for each step
 	metricsAfter := gatherHistogramCounts(t)
 	for _, step := range []string{
-		"create_pod", "wait_for_pod_ip",
-		"pod_scheduled", "pod_network_ready",
-		"init_container", "container_start", "readiness",
+		"create_pod", "wait_for_ready",
+		"pod_scheduled", "container_start", "readiness",
 		"register_with_gateway", "annotate_pod", "total",
 	} {
 		if metricsAfter[step] <= metricsBefore[step] {

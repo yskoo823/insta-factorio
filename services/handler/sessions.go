@@ -17,9 +17,11 @@ import (
 )
 
 const (
-	namespace             = "factorio-sessions"
-	podPort               = 34197
-	gatewayPortAnnotation = "insta-factorio/gateway-port"
+	namespace              = "factorio-sessions"
+	podPort                = 34197
+	gatewayPortAnnotation  = "insta-factorio/gateway-port"
+	readinessGateCondition = "insta-factorio.io/server-bound"
+	sessionServiceAccount  = "factorio-session"
 )
 
 type createSessionRequest struct {
@@ -215,6 +217,10 @@ func buildPod(name, namespace, saveName, savesBucket string) *corev1.Pod {
 		Spec: corev1.PodSpec{
 			RestartPolicy:                 corev1.RestartPolicyNever,
 			TerminationGracePeriodSeconds: &gracePeriod,
+			ServiceAccountName:            sessionServiceAccount,
+			ReadinessGates: []corev1.PodReadinessGate{
+				{ConditionType: readinessGateCondition},
+			},
 			Containers: []corev1.Container{
 				{
 					Name:    "factorio",
@@ -224,15 +230,12 @@ func buildPod(name, namespace, saveName, savesBucket string) *corev1.Pod {
 						{Name: "SAVES_BUCKET", Value: savesBucket},
 						{Name: "SAVE_NAME", Value: saveName},
 						{Name: "AWS_REGION", Value: "us-west-2"},
-					},
-					ReadinessProbe: &corev1.Probe{
-						ProbeHandler: corev1.ProbeHandler{
-							Exec: &corev1.ExecAction{
-								Command: []string{"sh", "-c", "grep -qi 8595 /proc/net/udp"},
-							},
-						},
-						InitialDelaySeconds: 1,
-						PeriodSeconds:       1,
+						{Name: "POD_NAME", ValueFrom: &corev1.EnvVarSource{
+							FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"},
+						}},
+						{Name: "POD_NAMESPACE", ValueFrom: &corev1.EnvVarSource{
+							FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.namespace"},
+						}},
 					},
 				},
 			},

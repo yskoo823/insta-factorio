@@ -34,7 +34,7 @@ func (tr *podTimingTracker) onScheduled(createdAt, t time.Time) {
 	metrics.CreateSessionDuration.WithLabelValues("pod_scheduled").Observe(d.Seconds())
 }
 
-func (tr *podTimingTracker) onContainersReady(t time.Time) {
+func (tr *podTimingTracker) onServerBound(t time.Time) {
 	if tr.scheduledAt == nil || tr.containersReadyAt != nil {
 		return
 	}
@@ -90,8 +90,8 @@ func waitForPodIP(ctx context.Context, client kubernetes.Interface, namespace, n
 				switch {
 				case c.Type == corev1.PodScheduled && c.Status == corev1.ConditionTrue:
 					tracker.onScheduled(pod.CreationTimestamp.Time, now)
-				case c.Type == corev1.ContainersReady && c.Status == corev1.ConditionTrue:
-					tracker.onContainersReady(now)
+				case string(c.Type) == readinessGateCondition && c.Status == corev1.ConditionTrue:
+					tracker.onServerBound(now)
 				}
 			}
 
@@ -112,7 +112,7 @@ func waitForPodIP(ctx context.Context, client kubernetes.Interface, namespace, n
 
 func isPodReady(pod *corev1.Pod) bool {
 	for _, c := range pod.Status.Conditions {
-		if c.Type == corev1.ContainersReady && c.Status == corev1.ConditionTrue {
+		if string(c.Type) == readinessGateCondition && c.Status == corev1.ConditionTrue {
 			return true
 		}
 	}

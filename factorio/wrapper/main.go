@@ -1,16 +1,30 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"fmt"
+	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+)
+
+const (
+	readinessGateCondition = "insta-factorio.io/server-bound"
+	factorioUDPPortHex     = "8595" // 34197 in hex
+	saTokenPath            = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+	saCAPath               = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
 )
 
 func main() {
@@ -49,6 +63,22 @@ func main() {
 		slog.Error("failed to start factorio", "err", err)
 		os.Exit(1)
 	}
+	factorioStarted := time.Now()
+
+	go func() {
+		if err := waitForUDPBind(30 * time.Second); err != nil {
+			slog.Error("factorio did not bind UDP port", "err", err)
+			return
+		}
+		slog.Info("factorio bound UDP port", "bind_ms", time.Since(factorioStarted).Milliseconds())
+
+		signalStart := time.Now()
+		if err := signalReady(); err != nil {
+			slog.Error("failed to signal readiness", "err", err)
+			return
+		}
+		slog.Info("readiness signaled", "signal_ms", time.Since(signalStart).Milliseconds())
+	}()
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGTERM)
@@ -116,4 +146,73 @@ func uploadSave(client *s3.Client, bucket, saveName string) error {
 		Body:   f,
 	})
 	return err
+}
+
+func waitForUDPBind(timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		data, err := os.ReadFile("/proc/net/udp")
+		if err == nil && bytes.Contains(bytes.ToLower(data), []byte(factorioUDPPortHex)) {
+			return nil
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return fmt.Errorf("timeout waiting for UDP port to bind")
+}
+
+func signalReady() error {
+	podName := os.Getenv("POD_NAME")
+	podNamespace := os.Getenv("POD_NAMESPACE")
+	if podName == "" || podNamespace == "" {
+		return fmt.Errorf("POD_NAME and POD_NAMESPACE must be set")
+	}
+	apiHost := os.Getenv("KUBERNETES_SERVICE_HOST")
+	apiPort := os.Getenv("KUBERNETES_SERVICE_PORT")
+	if apiHost == "" || apiPort == "" {
+		return fmt.Errorf("KUBERNETES_SERVICE_HOST and KUBERNETES_SERVICE_PORT must be set")
+	}
+
+	token, err := os.ReadFile(saTokenPath)
+	if err != nil {
+		return fmt.Errorf("read token: %w", err)
+	}
+	caCert, err := os.ReadFile(saCAPath)
+	if err != nil {
+		return fmt.Errorf("read CA: %w", err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(caCert) {
+		return fmt.Errorf("parse CA cert")
+	}
+
+	url := fmt.Sprintf("https://%s:%s/api/v1/namespaces/%s/pods/%s/status",
+		apiHost, apiPort, podNamespace, podName)
+	body := fmt.Sprintf(
+		`{"status":{"conditions":[{"type":%q,"status":"True","lastTransitionTime":%q,"reason":"FactorioBound"}]}}`,
+		readinessGateCondition, time.Now().UTC().Format(time.RFC3339),
+	)
+
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPatch, url, strings.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(token)))
+	req.Header.Set("Content-Type", "application/strategic-merge-patch+json")
+	req.Header.Set("Accept", "application/json")
+
+	client := &http.Client{
+		Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}},
+		Timeout:   5 * time.Second,
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 400 {
+		respBody, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("status %d: %s", resp.StatusCode, string(respBody))
+	}
+	return nil
 }

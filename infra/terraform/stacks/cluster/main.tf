@@ -324,6 +324,42 @@ resource "kubernetes_role_binding" "insta_factorio" {
   }
 }
 
+resource "kubernetes_service_account" "factorio_session" {
+  metadata {
+    name      = "factorio-session"
+    namespace = kubernetes_namespace.factorio_sessions.metadata[0].name
+  }
+}
+
+resource "kubernetes_role" "factorio_session" {
+  metadata {
+    name      = "factorio-session"
+    namespace = kubernetes_namespace.factorio_sessions.metadata[0].name
+  }
+  rule {
+    api_groups = [""]
+    resources  = ["pods/status"]
+    verbs      = ["patch"]
+  }
+}
+
+resource "kubernetes_role_binding" "factorio_session" {
+  metadata {
+    name      = "factorio-session"
+    namespace = kubernetes_namespace.factorio_sessions.metadata[0].name
+  }
+  subject {
+    kind      = "ServiceAccount"
+    name      = kubernetes_service_account.factorio_session.metadata[0].name
+    namespace = kubernetes_namespace.factorio_sessions.metadata[0].name
+  }
+  role_ref {
+    api_group = "rbac.authorization.k8s.io"
+    kind      = "Role"
+    name      = kubernetes_role.factorio_session.metadata[0].name
+  }
+}
+
 resource "kubernetes_daemonset" "image_puller" {
   metadata {
     name      = "image-puller"
