@@ -1,0 +1,1 @@
+ALTER TABLE sessions ADD COLUMN gateway_port INTEGER NOT NULL DEFAULT 0;

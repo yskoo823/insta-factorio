@@ -1,11 +1,49 @@
 locals {
+  azs = slice(data.aws_availability_zones.available.names, 0, 3)
+
   tags = {
     Project   = var.cluster_name
     ManagedBy = "terraform"
   }
 }
 
+data "aws_availability_zones" "available" {
+  filter {
+    name   = "opt-in-status"
+    values = ["opt-in-not-required"]
+  }
+}
+
 data "aws_caller_identity" "current" {}
+
+# VPC
+
+module "vpc" {
+  source  = "terraform-aws-modules/vpc/aws"
+  version = "~> 5.0"
+
+  name = "${var.cluster_name}-vpc"
+  cidr = var.vpc_cidr
+
+  azs             = local.azs
+  private_subnets = [for k, v in local.azs : cidrsubnet(var.vpc_cidr, 4, k)]
+  public_subnets  = [for k, v in local.azs : cidrsubnet(var.vpc_cidr, 8, k + 48)]
+
+  enable_nat_gateway      = true
+  single_nat_gateway      = true
+  enable_dns_hostnames    = true
+  map_public_ip_on_launch = true
+
+  public_subnet_tags = {
+    "kubernetes.io/role/elb" = 1
+  }
+
+  private_subnet_tags = {
+    "kubernetes.io/role/internal-elb" = 1
+  }
+
+  tags = local.tags
+}
 
 # S3 bucket for Factorio saves
 
@@ -140,4 +178,44 @@ resource "aws_iam_user_policy" "eks_console_admin" {
       Resource = "*"
     }]
   })
+}
+
+# RDS
+
+resource "aws_security_group" "rds" {
+  name   = "${var.cluster_name}-rds"
+  vpc_id = module.vpc.vpc_id
+
+  ingress {
+    from_port   = 5432
+    to_port     = 5432
+    protocol    = "tcp"
+    cidr_blocks = [var.vpc_cidr]
+  }
+
+  tags = local.tags
+}
+
+resource "aws_db_subnet_group" "main" {
+  name       = var.cluster_name
+  subnet_ids = module.vpc.private_subnets
+  tags       = local.tags
+}
+
+resource "aws_db_instance" "main" {
+  identifier        = var.cluster_name
+  engine            = "postgres"
+  engine_version    = "16"
+  instance_class    = "db.t3.micro"
+  allocated_storage = 20
+
+  db_name  = "insta_factorio"
+  username = "insta_factorio"
+  password = var.db_password
+
+  db_subnet_group_name   = aws_db_subnet_group.main.name
+  vpc_security_group_ids = [aws_security_group.rds.id]
+
+  skip_final_snapshot = true
+  tags                = local.tags
 }

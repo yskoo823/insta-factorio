@@ -33,3 +33,32 @@ output "cluster_admin_role_arn" {
 output "eks_console_admin_arn" {
   value = aws_iam_user.eks_console_admin.arn
 }
+
+output "vpc_id" {
+  value = module.vpc.vpc_id
+}
+
+output "private_subnets" {
+  value = module.vpc.private_subnets
+}
+
+output "public_subnets" {
+  value = module.vpc.public_subnets
+}
+
+output "private_route_table_ids" {
+  value = module.vpc.private_route_table_ids
+}
+
+output "vpc_cidr" {
+  value = var.vpc_cidr
+}
+
+output "db_address" {
+  value = aws_db_instance.main.address
+}
+
+output "database_url" {
+  value     = "postgres://insta_factorio:${var.db_password}@${aws_db_instance.main.address}:5432/insta_factorio"
+  sensitive = true
+}

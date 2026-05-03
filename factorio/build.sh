@@ -8,4 +8,5 @@ docker buildx build \
   -f factorio/Dockerfile \
   -t ACCOUNT_ID.dkr.ecr.us-west-2.amazonaws.com/insta-factorio/factorio:latest \
   --push \
-  .
+  . &&
+kubectl rollout restart daemonset/image-puller -n insta-factorio

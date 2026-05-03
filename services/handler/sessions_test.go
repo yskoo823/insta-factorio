@@ -94,7 +94,7 @@ func TestCreateSession(t *testing.T) {
 	}
 	defer db.Close()
 	mock.ExpectExec("INSERT INTO sessions").
-		WithArgs("factorio-session-test").
+		WithArgs("factorio-session-test", 30000).
 		WillReturnResult(sqlmock.NewResult(1, 1))
 
 	CreateSession(fakeClient, gateway.URL, "test-bucket", db)(w, req)
@@ -162,7 +162,7 @@ func TestCreateSession(t *testing.T) {
 	for _, field := range []string{
 		"total_ms", "create_pod_ms", "wait_for_ready_ms",
 		"pod_scheduled_ms", "container_start_ms", "readiness_ms",
-		"register_gateway_ms", "annotate_pod_ms",
+		"register_gateway_ms",
 	} {
 		if _, ok := logEntry[field]; !ok {
 			t.Errorf("log missing field %q", field)
@@ -174,7 +174,7 @@ func TestCreateSession(t *testing.T) {
 	for _, step := range []string{
 		"create_pod", "wait_for_ready",
 		"pod_scheduled", "container_start", "readiness",
-		"register_with_gateway", "annotate_pod", "total",
+		"register_with_gateway", "total",
 	} {
 		if metricsAfter[step] <= metricsBefore[step] {
 			t.Errorf("expected metric observation for step %q", step)

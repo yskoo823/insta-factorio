@@ -9,3 +9,16 @@ variable "cluster_name" {
   type        = string
   default     = "insta-factorio"
 }
+
+variable "vpc_cidr" {
+  description = "VPC CIDR block"
+  type        = string
+  default     = "10.0.0.0/16"
+}
+
+variable "db_password" {
+  description = "RDS Postgres password"
+  type        = string
+  default     = "admin123"
+  sensitive   = true
+}

@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"strconv"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -19,7 +18,6 @@ import (
 const (
 	namespace              = "factorio-sessions"
 	podPort                = 34197
-	gatewayPortAnnotation  = "insta-factorio/gateway-port"
 	readinessGateCondition = "insta-factorio.io/server-bound"
 	sessionServiceAccount  = "factorio-session"
 )
@@ -83,18 +81,10 @@ func CreateSession(client kubernetes.Interface, gatewayURL, savesBucket string, 
 		}
 		registerGatewayMs := observeStep("register_with_gateway", t)
 
-		t = time.Now()
-		if err := annotatePodPort(ctx, client, namespace, podName, port); err != nil {
-			client.CoreV1().Pods(namespace).Delete(context.Background(), podName, metav1.DeleteOptions{})
-			http.Error(w, fmt.Sprintf("failed to annotate pod: %v", err), http.StatusInternalServerError)
-			return
-		}
-		annotatePodMs := observeStep("annotate_pod", t)
-
 		totalMs := observeStep("total", start)
 
 		if _, err := db.ExecContext(r.Context(),
-			`INSERT INTO sessions (pod_name) VALUES ($1)`, podName,
+			`INSERT INTO sessions (pod_name, gateway_port) VALUES ($1, $2)`, podName, port,
 		); err != nil {
 			http.Error(w, fmt.Sprintf("failed to record session: %v", err), http.StatusInternalServerError)
 			return
@@ -111,7 +101,6 @@ func CreateSession(client kubernetes.Interface, gatewayURL, savesBucket string, 
 			"container_start_ms", podTimings.containerStartMs,
 			"readiness_ms", podTimings.readinessMs,
 			"register_gateway_ms", registerGatewayMs,
-			"annotate_pod_ms", annotatePodMs,
 		)
 
 		w.Header().Set("Content-Type", "application/json")
@@ -128,17 +117,10 @@ func DeleteSession(client kubernetes.Interface, gatewayURL string, db *sql.DB) h
 	return func(w http.ResponseWriter, r *http.Request) {
 		podName := fmt.Sprintf("factorio-session-%s", r.PathValue("name"))
 
-		pod, err := client.CoreV1().Pods(namespace).Get(r.Context(), podName, metav1.GetOptions{})
-		if err != nil {
-			http.Error(w, fmt.Sprintf("failed to get pod: %v", err), http.StatusInternalServerError)
-			return
-		}
-
-		if portStr, ok := pod.Annotations[gatewayPortAnnotation]; ok {
-			port, err := strconv.Atoi(portStr)
-			if err == nil {
-				releaseFromGateway(r.Context(), gatewayURL, port)
-			}
+		var gatewayPort int
+		db.QueryRowContext(r.Context(), `SELECT gateway_port FROM sessions WHERE pod_name = $1`, podName).Scan(&gatewayPort)
+		if gatewayPort != 0 {
+			releaseFromGateway(r.Context(), gatewayURL, gatewayPort)
 		}
 
 		if err := client.CoreV1().Pods(namespace).Delete(r.Context(), podName, metav1.DeleteOptions{}); err != nil {
@@ -194,19 +176,6 @@ func releaseFromGateway(ctx context.Context, gatewayURL string, port int) {
 	resp.Body.Close()
 }
 
-func annotatePodPort(ctx context.Context, client kubernetes.Interface, namespace, podName string, port int) error {
-	pod, err := client.CoreV1().Pods(namespace).Get(ctx, podName, metav1.GetOptions{})
-	if err != nil {
-		return err
-	}
-	if pod.Annotations == nil {
-		pod.Annotations = make(map[string]string)
-	}
-	pod.Annotations[gatewayPortAnnotation] = strconv.Itoa(port)
-	_, err = client.CoreV1().Pods(namespace).Update(ctx, pod, metav1.UpdateOptions{})
-	return err
-}
-
 func buildPod(name, namespace, saveName, savesBucket string) *corev1.Pod {
 	gracePeriod := int64(120)
 	return &corev1.Pod{
@@ -223,9 +192,10 @@ func buildPod(name, namespace, saveName, savesBucket string) *corev1.Pod {
 			},
 			Containers: []corev1.Container{
 				{
-					Name:    "factorio",
-					Image:   "ACCOUNT_ID.dkr.ecr.us-west-2.amazonaws.com/insta-factorio/factorio:latest",
-					Command: []string{"/factorio-session-wrapper"},
+					Name:            "factorio",
+					Image:           "ACCOUNT_ID.dkr.ecr.us-west-2.amazonaws.com/insta-factorio/factorio:latest",
+					ImagePullPolicy: corev1.PullIfNotPresent,
+					Command:         []string{"/factorio-session-wrapper"},
 					Env: []corev1.EnvVar{
 						{Name: "SAVES_BUCKET", Value: savesBucket},
 						{Name: "SAVE_NAME", Value: saveName},

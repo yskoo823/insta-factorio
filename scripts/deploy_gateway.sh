@@ -6,7 +6,7 @@ aws ecr get-login-password --region us-west-2 --profile terraform \
 aws eks update-kubeconfig --name insta-factorio --region us-west-2 --profile terraform &&
 docker buildx build \
   --platform linux/amd64 \
-  -f Dockerfile \
+  -f services/gateway/Dockerfile \
   -t ACCOUNT_ID.dkr.ecr.us-west-2.amazonaws.com/insta-factorio/gateway:latest \
   --push \
   . &&

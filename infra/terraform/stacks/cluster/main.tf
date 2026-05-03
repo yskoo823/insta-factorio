@@ -1,16 +1,7 @@
 locals {
-  azs = slice(data.aws_availability_zones.available.names, 0, 3)
-
   tags = {
     Project   = var.cluster_name
     ManagedBy = "terraform"
-  }
-}
-
-data "aws_availability_zones" "available" {
-  filter {
-    name   = "opt-in-status"
-    values = ["opt-in-not-required"]
   }
 }
 
@@ -24,36 +15,9 @@ data "terraform_remote_state" "persistent" {
   }
 }
 
-module "vpc" {
-  source  = "terraform-aws-modules/vpc/aws"
-  version = "~> 5.0"
-
-  name = "${var.cluster_name}-vpc"
-  cidr = var.vpc_cidr
-
-  azs             = local.azs
-  private_subnets = [for k, v in local.azs : cidrsubnet(var.vpc_cidr, 4, k)]
-  public_subnets  = [for k, v in local.azs : cidrsubnet(var.vpc_cidr, 8, k + 48)]
-
-  enable_nat_gateway      = true
-  single_nat_gateway      = true
-  enable_dns_hostnames    = true
-  map_public_ip_on_launch = true
-
-  public_subnet_tags = {
-    "kubernetes.io/role/elb" = 1
-  }
-
-  private_subnet_tags = {
-    "kubernetes.io/role/internal-elb" = 1
-  }
-
-  tags = local.tags
-}
-
 resource "aws_security_group" "gateway" {
   name   = "${var.cluster_name}-gateway"
-  vpc_id = module.vpc.vpc_id
+  vpc_id = data.terraform_remote_state.persistent.outputs.vpc_id
 
   ingress {
     from_port   = 30000
@@ -73,7 +37,7 @@ resource "aws_security_group" "gateway" {
     from_port   = 0
     to_port     = 0
     protocol    = "-1"
-    cidr_blocks = [var.vpc_cidr]
+    cidr_blocks = [data.terraform_remote_state.persistent.outputs.vpc_cidr]
   }
 
   tags = local.tags
@@ -87,7 +51,7 @@ module "eks" {
   cluster_version = var.cluster_version
 
   cluster_endpoint_public_access           = true
-  enable_cluster_creator_admin_permissions = true
+  enable_cluster_creator_admin_permissions = false
 
   node_security_group_additional_rules = {
     ingress_gateway_udp = {
@@ -100,8 +64,8 @@ module "eks" {
     }
   }
 
-  vpc_id     = module.vpc.vpc_id
-  subnet_ids = module.vpc.private_subnets
+  vpc_id     = data.terraform_remote_state.persistent.outputs.vpc_id
+  subnet_ids = data.terraform_remote_state.persistent.outputs.private_subnets
 
   eks_managed_node_groups = {
     default = {
@@ -132,7 +96,7 @@ module "eks" {
       }
 
       vpc_security_group_ids = [aws_security_group.gateway.id]
-      subnet_ids             = module.vpc.public_subnets
+      subnet_ids             = data.terraform_remote_state.persistent.outputs.public_subnets
     }
   }
 
@@ -140,10 +104,10 @@ module "eks" {
 }
 
 resource "aws_vpc_endpoint" "s3" {
-  vpc_id            = module.vpc.vpc_id
+  vpc_id            = data.terraform_remote_state.persistent.outputs.vpc_id
   service_name      = "com.amazonaws.${var.region}.s3"
   vpc_endpoint_type = "Gateway"
-  route_table_ids   = module.vpc.private_route_table_ids
+  route_table_ids   = data.terraform_remote_state.persistent.outputs.private_route_table_ids
   tags              = local.tags
 }
 
@@ -167,6 +131,12 @@ resource "aws_iam_policy" "s3_saves_read" {
 
 data "aws_caller_identity" "current" {}
 
+resource "aws_eks_access_entry" "terraform_role" {
+  cluster_name  = module.eks.cluster_name
+  principal_arn = "arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/TerraformRole"
+  type          = "STANDARD"
+}
+
 resource "aws_eks_access_policy_association" "terraform_role" {
   cluster_name  = module.eks.cluster_name
   principal_arn = "arn:aws:iam::${data.aws_caller_identity.current.account_id}:role/TerraformRole"
@@ -175,6 +145,8 @@ resource "aws_eks_access_policy_association" "terraform_role" {
   access_scope {
     type = "cluster"
   }
+
+  depends_on = [aws_eks_access_entry.terraform_role]
 }
 
 resource "aws_eks_access_entry" "cluster_admin" {
@@ -230,6 +202,7 @@ resource "kubernetes_config_map" "grafana_datasource_prometheus" {
           isDefault: true
     EOT
   }
+  depends_on = [helm_release.prometheus]
 }
 
 resource "kubernetes_config_map" "grafana_datasource_loki" {
@@ -251,6 +224,7 @@ resource "kubernetes_config_map" "grafana_datasource_loki" {
           isDefault: false
     EOT
   }
+  depends_on = [helm_release.loki]
 }
 
 resource "helm_release" "loki" {
@@ -422,7 +396,7 @@ resource "kubernetes_deployment" "insta_factorio" {
           }
           env {
             name  = "DATABASE_URL"
-            value = "postgres://insta_factorio:${var.db_password}@${aws_db_instance.main.address}:5432/insta_factorio"
+            value = data.terraform_remote_state.persistent.outputs.database_url
           }
         }
       }
@@ -471,6 +445,7 @@ resource "kubernetes_config_map" "grafana_dashboard_create_session" {
   data = {
     "CreateSession-dashboard.json" = file("${path.module}/dashboards/CreateSession-dashboard.json")
   }
+  depends_on = [helm_release.prometheus]
 }
 
 
@@ -522,44 +497,6 @@ resource "kubernetes_daemonset" "eip_associate" {
       }
     }
   }
-}
-
-resource "aws_security_group" "rds" {
-  name   = "${var.cluster_name}-rds"
-  vpc_id = module.vpc.vpc_id
-
-  ingress {
-    from_port       = 5432
-    to_port         = 5432
-    protocol        = "tcp"
-    security_groups = [module.eks.node_security_group_id]
-  }
-
-  tags = local.tags
-}
-
-resource "aws_db_subnet_group" "main" {
-  name       = var.cluster_name
-  subnet_ids = module.vpc.private_subnets
-  tags       = local.tags
-}
-
-resource "aws_db_instance" "main" {
-  identifier        = var.cluster_name
-  engine            = "postgres"
-  engine_version    = "16"
-  instance_class    = "db.t3.micro"
-  allocated_storage = 20
-
-  db_name  = "insta_factorio"
-  username = "insta_factorio"
-  password = var.db_password
-
-  db_subnet_group_name   = aws_db_subnet_group.main.name
-  vpc_security_group_ids = [aws_security_group.rds.id]
-
-  skip_final_snapshot = true
-  tags                = local.tags
 }
 
 resource "kubernetes_deployment" "gateway" {
@@ -625,7 +562,7 @@ resource "kubernetes_pod" "rds_proxy" {
     container {
       name    = "socat"
       image   = "alpine/socat"
-      command = ["socat", "TCP-LISTEN:5432,fork", "TCP:${aws_db_instance.main.address}:5432"]
+      command = ["socat", "TCP-LISTEN:5432,fork", "TCP:${data.terraform_remote_state.persistent.outputs.db_address}:5432"]
     }
   }
 }

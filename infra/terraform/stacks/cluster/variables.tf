@@ -16,12 +16,6 @@ variable "cluster_version" {
   default     = "1.34"
 }
 
-variable "vpc_cidr" {
-  description = "VPC CIDR block"
-  type        = string
-  default     = "10.0.0.0/16"
-}
-
 variable "node_instance_type" {
   description = "EC2 instance type for worker nodes"
   type        = string
@@ -50,9 +44,3 @@ variable "grafana_password" {
   sensitive   = true
 }
 
-variable "db_password" {
-  description = "RDS Postgres password"
-  type        = string
-  default     = "admin123"
-  sensitive   = true
-}
