@@ -62,3 +62,11 @@ output "database_url" {
   value     = "postgres://insta_factorio:${var.db_password}@${aws_db_instance.main.address}:5432/insta_factorio"
   sensitive = true
 }
+
+output "cognito_user_pool_id" {
+  value = aws_cognito_user_pool.main.id
+}
+
+output "cognito_client_id" {
+  value = aws_cognito_user_pool_client.api.id
+}

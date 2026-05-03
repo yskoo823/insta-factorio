@@ -1,11 +1,14 @@
 package main
 
 import (
+	"context"
 	"log"
 	"log/slog"
 	"net/http"
 	"os"
 
+	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/cognitoidentityprovider"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/yunseong/insta-factorio/db"
 	"github.com/yunseong/insta-factorio/k8s"
@@ -36,13 +39,27 @@ func main() {
 		log.Fatal("DATABASE_URL env var is required")
 	}
 
+	cognitoClientID := os.Getenv("COGNITO_CLIENT_ID")
+	if cognitoClientID == "" {
+		log.Fatal("COGNITO_CLIENT_ID env var is required")
+	}
+
 	database, err := db.Open(databaseURL)
 	if err != nil {
 		log.Fatalf("failed to open database: %v", err)
 	}
 	defer database.Close()
 
+	awsCfg, err := config.LoadDefaultConfig(context.Background(), config.WithRegion("us-west-2"))
+	if err != nil {
+		log.Fatalf("failed to load AWS config: %v", err)
+	}
+	cognitoClient := cognitoidentityprovider.NewFromConfig(awsCfg)
+
 	mux := http.NewServeMux()
+	mux.HandleFunc("POST /auth/register", handler.Register(cognitoClient, cognitoClientID, database))
+	mux.HandleFunc("POST /auth/confirm", handler.Confirm(cognitoClient, cognitoClientID, database))
+	mux.HandleFunc("POST /auth/login", handler.Login(cognitoClient, cognitoClientID))
 	mux.HandleFunc("POST /sessions", handler.CreateSession(client, gatewayURL, savesBucket, database))
 	mux.HandleFunc("DELETE /sessions/{name}", handler.DeleteSession(client, gatewayURL, database))
 	mux.Handle("GET /metrics", promhttp.Handler())

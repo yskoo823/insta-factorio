@@ -180,6 +180,37 @@ resource "aws_iam_user_policy" "eks_console_admin" {
   })
 }
 
+# Cognito
+
+resource "aws_cognito_user_pool" "main" {
+  name = var.cluster_name
+
+  username_attributes      = ["email"]
+  auto_verified_attributes = ["email"]
+
+  password_policy {
+    minimum_length    = 8
+    require_lowercase = true
+    require_numbers   = true
+    require_uppercase = false
+    require_symbols   = false
+  }
+
+  tags = local.tags
+}
+
+resource "aws_cognito_user_pool_client" "api" {
+  name         = "${var.cluster_name}-api"
+  user_pool_id = aws_cognito_user_pool.main.id
+
+  generate_secret = false
+
+  explicit_auth_flows = [
+    "ALLOW_USER_PASSWORD_AUTH",
+    "ALLOW_REFRESH_TOKEN_AUTH",
+  ]
+}
+
 # RDS
 
 resource "aws_security_group" "rds" {

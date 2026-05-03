@@ -4,12 +4,18 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"testing"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/cognitoidentityprovider"
 )
 
 func serverURL() string {
@@ -58,4 +64,137 @@ func TestCreateSession(t *testing.T) {
 	// cleanup
 	req, _ := http.NewRequest(http.MethodDelete, fmt.Sprintf("%s/sessions/integ-test", serverURL()), nil)
 	http.DefaultClient.Do(req)
+}
+
+// TestAuth exercises the full register → confirm → login flow.
+//
+// Email confirmation is bypassed via AdminConfirmSignUp so the test is
+// self-contained. To test the /auth/confirm endpoint's happy path with a real
+// code, set COGNITO_CONFIRM_CODE in the environment (useful for one-off manual
+// verification).
+//
+// Requires: COGNITO_USER_POOL_ID (from `terraform output -raw cognito_user_pool_id`
+// in the persistent stack).
+func TestAuth(t *testing.T) {
+	userPoolID := os.Getenv("COGNITO_USER_POOL_ID")
+	if userPoolID == "" {
+		t.Skip("COGNITO_USER_POOL_ID not set; skipping auth integration test")
+	}
+
+	email := fmt.Sprintf("integ-test-%d@example.com", time.Now().UnixMilli())
+	password := "TestPass123!"
+
+	cfg, err := awsconfig.LoadDefaultConfig(context.Background())
+	if err != nil {
+		t.Fatalf("failed to load AWS config: %v", err)
+	}
+	admin := cognitoidentityprovider.NewFromConfig(cfg)
+
+	t.Cleanup(func() {
+		admin.AdminDeleteUser(context.Background(), &cognitoidentityprovider.AdminDeleteUserInput{
+			UserPoolId: aws.String(userPoolID),
+			Username:   aws.String(email),
+		})
+	})
+
+	// Register
+	t.Run("register", func(t *testing.T) {
+		resp := post(t, "/auth/register", map[string]string{"email": email, "password": password})
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusCreated {
+			body, _ := io.ReadAll(resp.Body)
+			t.Fatalf("expected 201, got %d: %s", resp.StatusCode, body)
+		}
+	})
+
+	// Duplicate register
+	t.Run("register_duplicate", func(t *testing.T) {
+		resp := post(t, "/auth/register", map[string]string{"email": email, "password": password})
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusConflict {
+			t.Errorf("expected 409, got %d", resp.StatusCode)
+		}
+	})
+
+	// Confirm with wrong code (user is still unconfirmed at this point)
+	t.Run("confirm_wrong_code", func(t *testing.T) {
+		resp := post(t, "/auth/confirm", map[string]string{"email": email, "code": "000000"})
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("expected 400, got %d", resp.StatusCode)
+		}
+	})
+
+	// Confirm happy path — only runs when a real code is available
+	t.Run("confirm", func(t *testing.T) {
+		code := os.Getenv("COGNITO_CONFIRM_CODE")
+		if code == "" {
+			// Bypass email by confirming via admin API so the rest of the test can proceed
+			if _, err := admin.AdminConfirmSignUp(context.Background(), &cognitoidentityprovider.AdminConfirmSignUpInput{
+				UserPoolId: aws.String(userPoolID),
+				Username:   aws.String(email),
+			}); err != nil {
+				t.Fatalf("admin confirm failed: %v", err)
+			}
+			t.Skip("COGNITO_CONFIRM_CODE not set; used AdminConfirmSignUp to unblock login test")
+		}
+
+		resp := post(t, "/auth/confirm", map[string]string{"email": email, "code": code})
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusNoContent {
+			body, _ := io.ReadAll(resp.Body)
+			t.Fatalf("expected 204, got %d: %s", resp.StatusCode, body)
+		}
+	})
+
+	// Login
+	t.Run("login", func(t *testing.T) {
+		resp := post(t, "/auth/login", map[string]string{"email": email, "password": password})
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(resp.Body)
+			t.Fatalf("expected 200, got %d: %s", resp.StatusCode, body)
+		}
+		var result struct {
+			AccessToken  string `json:"access_token"`
+			IDToken      string `json:"id_token"`
+			RefreshToken string `json:"refresh_token"`
+			ExpiresIn    int32  `json:"expires_in"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+			t.Fatalf("failed to decode login response: %v", err)
+		}
+		if result.AccessToken == "" {
+			t.Error("expected access_token in response")
+		}
+		if result.IDToken == "" {
+			t.Error("expected id_token in response")
+		}
+		if result.RefreshToken == "" {
+			t.Error("expected refresh_token in response")
+		}
+		if result.ExpiresIn == 0 {
+			t.Error("expected expires_in in response")
+		}
+		t.Logf("login ok: expires_in=%d", result.ExpiresIn)
+	})
+
+	// Login with wrong password
+	t.Run("login_wrong_password", func(t *testing.T) {
+		resp := post(t, "/auth/login", map[string]string{"email": email, "password": "wrongpassword"})
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Errorf("expected 401, got %d", resp.StatusCode)
+		}
+	})
+}
+
+func post(t *testing.T, path string, body map[string]string) *http.Response {
+	t.Helper()
+	b, _ := json.Marshal(body)
+	resp, err := http.Post(serverURL()+path, "application/json", bytes.NewReader(b))
+	if err != nil {
+		t.Fatalf("POST %s failed: %v", path, err)
+	}
+	return resp
 }
