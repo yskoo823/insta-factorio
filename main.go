@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/cognitoidentityprovider"
@@ -51,6 +52,11 @@ func main() {
 		log.Fatal("COGNITO_USER_POOL_ID env var is required")
 	}
 
+	corsAllowedOrigins := os.Getenv("CORS_ALLOWED_ORIGINS")
+	if corsAllowedOrigins == "" {
+		log.Fatal("CORS_ALLOWED_ORIGINS env var is required")
+	}
+
 	database, err := db.Open(databaseURL)
 	if err != nil {
 		log.Fatalf("failed to open database: %v", err)
@@ -88,5 +94,5 @@ func main() {
 	mux.Handle("GET /metrics", promhttp.Handler())
 
 	log.Println("listening on :8080")
-	log.Fatal(http.ListenAndServe(":8080", mux))
+	log.Fatal(http.ListenAndServe(":8080", handler.CORS(strings.Split(corsAllowedOrigins, ","))(mux)))
 }

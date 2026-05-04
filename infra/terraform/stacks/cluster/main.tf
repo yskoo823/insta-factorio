@@ -414,6 +414,10 @@ resource "kubernetes_deployment" "insta_factorio" {
             name  = "COGNITO_USER_POOL_ID"
             value = data.terraform_remote_state.persistent.outputs.cognito_user_pool_id
           }
+          env {
+            name  = "CORS_ALLOWED_ORIGINS"
+            value = var.cors_allowed_origins
+          }
         }
       }
     }

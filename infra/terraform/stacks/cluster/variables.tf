@@ -44,3 +44,9 @@ variable "grafana_password" {
   sensitive   = true
 }
 
+variable "cors_allowed_origins" {
+  description = "Comma-separated list of origins allowed by the API CORS middleware"
+  type        = string
+  default     = "https://insta-factorio.com,https://www.insta-factorio.com,http://localhost:3000"
+}
+
