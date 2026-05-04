@@ -208,6 +208,7 @@ func buildPod(name, namespace, saveName, savesBucket, userID, workspaceID string
 			RestartPolicy:                 corev1.RestartPolicyNever,
 			TerminationGracePeriodSeconds: &gracePeriod,
 			ServiceAccountName:            sessionServiceAccount,
+			NodeSelector:                  map[string]string{"role": "sessions"},
 			ReadinessGates: []corev1.PodReadinessGate{
 				{ConditionType: readinessGateCondition},
 			},

@@ -68,15 +68,35 @@ module "eks" {
   subnet_ids = data.terraform_remote_state.persistent.outputs.private_subnets
 
   eks_managed_node_groups = {
-    default = {
+    server = {
+      instance_types = [var.node_instance_type]
+
+      min_size     = 1
+      max_size     = 2
+      desired_size = 1
+
+      labels = {
+        role = "server"
+      }
+
+      iam_role_additional_policies = {
+        s3_saves_rw = aws_iam_policy.s3_saves_rw.arn
+      }
+    }
+
+    sessions = {
       instance_types = [var.node_instance_type]
 
       min_size     = var.node_min_size
       max_size     = var.node_max_size
       desired_size = var.node_desired_size
 
+      labels = {
+        role = "sessions"
+      }
+
       iam_role_additional_policies = {
-        s3_saves_read = aws_iam_policy.s3_saves_read.arn
+        s3_saves_rw = aws_iam_policy.s3_saves_rw.arn
       }
     }
 
@@ -111,14 +131,19 @@ resource "aws_vpc_endpoint" "s3" {
   tags              = local.tags
 }
 
-resource "aws_iam_policy" "s3_saves_read" {
-  name = "${var.cluster_name}-s3-saves-read"
+resource "aws_iam_policy" "s3_saves_rw" {
+  name = "${var.cluster_name}-s3-saves-rw"
 
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [{
-      Effect   = "Allow"
-      Action   = ["s3:GetObject", "s3:ListBucket", "s3:PutObject"]
+      Effect = "Allow"
+      Action = [
+        "s3:GetObject",
+        "s3:ListBucket",
+        "s3:PutObject",
+        "s3:DeleteObject",
+      ]
       Resource = [
         "arn:aws:s3:::${data.terraform_remote_state.persistent.outputs.saves_bucket}",
         "arn:aws:s3:::${data.terraform_remote_state.persistent.outputs.saves_bucket}/*",
@@ -180,6 +205,31 @@ resource "helm_release" "prometheus" {
   set {
     name  = "grafana.sidecar.datasources.defaultDatasourceEnabled"
     value = "false"
+  }
+
+  set {
+    name  = "grafana.nodeSelector.role"
+    value = "server"
+  }
+
+  set {
+    name  = "prometheus.prometheusSpec.nodeSelector.role"
+    value = "server"
+  }
+
+  set {
+    name  = "alertmanager.alertmanagerSpec.nodeSelector.role"
+    value = "server"
+  }
+
+  set {
+    name  = "prometheusOperator.nodeSelector.role"
+    value = "server"
+  }
+
+  set {
+    name  = "kube-state-metrics.nodeSelector.role"
+    value = "server"
   }
 
   depends_on = [aws_eks_access_policy_association.terraform_role]
@@ -249,6 +299,11 @@ resource "helm_release" "loki" {
   set {
     name  = "grafana.sidecar.datasources.enabled"
     value = "false"
+  }
+
+  set {
+    name  = "loki.nodeSelector.role"
+    value = "server"
   }
 
   depends_on = [aws_eks_access_policy_association.terraform_role]
@@ -356,6 +411,7 @@ resource "kubernetes_daemonset" "image_puller" {
         labels = { app = "image-puller" }
       }
       spec {
+        node_selector = { role = "sessions" }
         init_container {
           name              = "pull-factorio"
           image             = "${data.terraform_remote_state.persistent.outputs.ecr_factorio_url}:latest"
@@ -388,6 +444,7 @@ resource "kubernetes_deployment" "insta_factorio" {
       }
       spec {
         service_account_name = kubernetes_service_account.insta_factorio.metadata[0].name
+        node_selector        = { role = "server" }
         container {
           name  = "server"
           image = "${data.terraform_remote_state.persistent.outputs.ecr_server_url}:latest"
@@ -581,6 +638,7 @@ resource "kubernetes_pod" "rds_proxy" {
     namespace = kubernetes_namespace.insta_factorio.metadata[0].name
   }
   spec {
+    node_selector = { role = "server" }
     container {
       name    = "socat"
       image   = "alpine/socat"
