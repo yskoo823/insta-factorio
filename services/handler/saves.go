@@ -6,10 +6,17 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
+
+type saveEntry struct {
+	ID        string    `json:"id"`
+	Name      string    `json:"name"`
+	CreatedAt time.Time `json:"created_at"`
+}
 
 func UploadSave(s3Client *s3.Client, savesBucket string, db *sql.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -55,14 +62,70 @@ func UploadSave(s3Client *s3.Client, savesBucket string, db *sql.DB) http.Handle
 			return
 		}
 
-		slog.Info("save uploaded", "workspace_id", workspaceID, "user_id", userID, "name", saveName, "key", key)
+		var save saveEntry
+		if err := db.QueryRowContext(r.Context(),
+			`INSERT INTO saves (workspace_id, name) VALUES ($1, $2)
+			 ON CONFLICT (workspace_id, name) DO UPDATE SET created_at = NOW()
+			 RETURNING id, name, created_at`,
+			workspaceID, saveName,
+		).Scan(&save.ID, &save.Name, &save.CreatedAt); err != nil {
+			slog.Error("failed to record save", "workspace_id", workspaceID, "user_id", userID, "name", saveName, "error", err)
+			http.Error(w, "failed to record save", http.StatusInternalServerError)
+			return
+		}
+
+		slog.Info("save uploaded", "save_id", save.ID, "workspace_id", workspaceID, "user_id", userID, "name", saveName, "key", key)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)
-		json.NewEncoder(w).Encode(map[string]string{"name": saveName})
+		json.NewEncoder(w).Encode(save)
 	}
 }
 
-func ListSaves(s3Client *s3.Client, savesBucket string, db *sql.DB) http.HandlerFunc {
+func DeleteSave(s3Client *s3.Client, savesBucket string, db *sql.DB) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		workspaceID := r.PathValue("id")
+		saveID := r.PathValue("save_id")
+		userID, _ := UserIDFromContext(r.Context())
+
+		var saveName string
+		err := db.QueryRowContext(r.Context(),
+			`SELECT s.name FROM saves s
+			 JOIN workspaces w ON w.id = s.workspace_id
+			 WHERE s.id = $1 AND w.id = $2 AND w.user_id = $3`,
+			saveID, workspaceID, userID,
+		).Scan(&saveName)
+		if err == sql.ErrNoRows {
+			http.Error(w, "save not found", http.StatusNotFound)
+			return
+		}
+		if err != nil {
+			slog.Error("failed to look up save", "save_id", saveID, "workspace_id", workspaceID, "error", err)
+			http.Error(w, "failed to look up save", http.StatusInternalServerError)
+			return
+		}
+
+		key := fmt.Sprintf("%s/%s/%s.zip", userID, workspaceID, saveName)
+		if _, err := s3Client.DeleteObject(r.Context(), &s3.DeleteObjectInput{
+			Bucket: aws.String(savesBucket),
+			Key:    aws.String(key),
+		}); err != nil {
+			slog.Error("failed to delete save from s3", "save_id", saveID, "key", key, "error", err)
+			http.Error(w, "failed to delete save", http.StatusInternalServerError)
+			return
+		}
+
+		if _, err := db.ExecContext(r.Context(), `DELETE FROM saves WHERE id = $1`, saveID); err != nil {
+			slog.Error("failed to delete save row", "save_id", saveID, "error", err)
+			http.Error(w, "failed to delete save", http.StatusInternalServerError)
+			return
+		}
+
+		slog.Info("save deleted", "save_id", saveID, "workspace_id", workspaceID, "user_id", userID, "name", saveName)
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+func ListSaves(db *sql.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		workspaceID := r.PathValue("id")
 		userID, _ := UserIDFromContext(r.Context())
@@ -77,30 +140,30 @@ func ListSaves(s3Client *s3.Client, savesBucket string, db *sql.DB) http.Handler
 			return
 		}
 
-		prefix := fmt.Sprintf("%s/%s/", userID, workspaceID)
-		out, err := s3Client.ListObjectsV2(r.Context(), &s3.ListObjectsV2Input{
-			Bucket: aws.String(savesBucket),
-			Prefix: aws.String(prefix),
-		})
+		rows, err := db.QueryContext(r.Context(),
+			`SELECT id, name, created_at FROM saves WHERE workspace_id = $1 ORDER BY created_at DESC`,
+			workspaceID,
+		)
 		if err != nil {
 			slog.Error("failed to list saves", "workspace_id", workspaceID, "user_id", userID, "error", err)
 			http.Error(w, "failed to list saves", http.StatusInternalServerError)
 			return
 		}
+		defer rows.Close()
 
-		names := []string{}
-		for _, obj := range out.Contents {
-			key := *obj.Key
-			// strip prefix and .zip suffix
-			name := key[len(prefix):]
-			if len(name) > 4 && name[len(name)-4:] == ".zip" {
-				name = name[:len(name)-4]
+		saves := []saveEntry{}
+		for rows.Next() {
+			var s saveEntry
+			if err := rows.Scan(&s.ID, &s.Name, &s.CreatedAt); err != nil {
+				slog.Error("failed to scan save row", "workspace_id", workspaceID, "user_id", userID, "error", err)
+				http.Error(w, "failed to read saves", http.StatusInternalServerError)
+				return
 			}
-			names = append(names, name)
+			saves = append(saves, s)
 		}
 
-		slog.Info("saves listed", "workspace_id", workspaceID, "user_id", userID, "count", len(names))
+		slog.Info("saves listed", "workspace_id", workspaceID, "user_id", userID, "count", len(saves))
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(names)
+		json.NewEncoder(w).Encode(saves)
 	}
 }

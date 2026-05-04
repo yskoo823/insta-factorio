@@ -1,11 +1,17 @@
 package handler
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 )
 
 type workspaceEntry struct {
@@ -79,7 +85,7 @@ func ListWorkspaces(db *sql.DB) http.HandlerFunc {
 	}
 }
 
-func DeleteWorkspace(db *sql.DB) http.HandlerFunc {
+func DeleteWorkspace(s3Client *s3.Client, savesBucket string, db *sql.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		workspaceID := r.PathValue("id")
 		userID, _ := UserIDFromContext(r.Context())
@@ -95,6 +101,12 @@ func DeleteWorkspace(db *sql.DB) http.HandlerFunc {
 		if count > 0 {
 			slog.Info("workspace delete blocked: active sessions", "workspace_id", workspaceID, "session_count", count)
 			http.Error(w, "workspace has active sessions", http.StatusConflict)
+			return
+		}
+
+		if err := deleteWorkspaceSaves(r.Context(), s3Client, savesBucket, userID, workspaceID); err != nil {
+			slog.Error("failed to delete saves from s3", "workspace_id", workspaceID, "user_id", userID, "error", err)
+			http.Error(w, "failed to delete saves", http.StatusInternalServerError)
 			return
 		}
 
@@ -114,6 +126,34 @@ func DeleteWorkspace(db *sql.DB) http.HandlerFunc {
 		slog.Info("workspace deleted", "workspace_id", workspaceID, "user_id", userID)
 		w.WriteHeader(http.StatusNoContent)
 	}
+}
+
+func deleteWorkspaceSaves(ctx context.Context, s3Client *s3.Client, bucket, userID, workspaceID string) error {
+	prefix := fmt.Sprintf("%s/%s/", userID, workspaceID)
+	paginator := s3.NewListObjectsV2Paginator(s3Client, &s3.ListObjectsV2Input{
+		Bucket: aws.String(bucket),
+		Prefix: aws.String(prefix),
+	})
+	for paginator.HasMorePages() {
+		page, err := paginator.NextPage(ctx)
+		if err != nil {
+			return fmt.Errorf("list saves: %w", err)
+		}
+		if len(page.Contents) == 0 {
+			continue
+		}
+		objects := make([]s3types.ObjectIdentifier, len(page.Contents))
+		for i, obj := range page.Contents {
+			objects[i] = s3types.ObjectIdentifier{Key: obj.Key}
+		}
+		if _, err := s3Client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+			Bucket: aws.String(bucket),
+			Delete: &s3types.Delete{Objects: objects, Quiet: aws.Bool(true)},
+		}); err != nil {
+			return fmt.Errorf("delete saves: %w", err)
+		}
+	}
+	return nil
 }
 
 func ListSessions(db *sql.DB) http.HandlerFunc {
