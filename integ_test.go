@@ -106,7 +106,8 @@ func TestCreateSession(t *testing.T) {
 	}
 
 	var result struct {
-		PodName   string `json:"pod_name"`
+		ID        string `json:"id"`
+		Name      string `json:"name"`
 		Namespace string `json:"namespace"`
 		Port      int    `json:"port"`
 	}
@@ -114,17 +115,20 @@ func TestCreateSession(t *testing.T) {
 		t.Fatalf("failed to decode response: %v", err)
 	}
 
-	if result.PodName == "" {
-		t.Error("expected pod_name in response")
+	if result.ID == "" {
+		t.Error("expected id in response")
+	}
+	if result.Name == "" {
+		t.Error("expected name in response")
 	}
 	if result.Port == 0 {
 		t.Error("expected port in response")
 	}
 
-	t.Logf("session created: pod=%s port=%d", result.PodName, result.Port)
+	t.Logf("session created: id=%s name=%s port=%d", result.ID, result.Name, result.Port)
 
 	// cleanup session
-	authDo(t, token, http.MethodDelete, "/workspaces/"+workspaceID+"/sessions/integ-test", nil)
+	authDo(t, token, http.MethodDelete, "/workspaces/"+workspaceID+"/sessions/"+result.ID, nil)
 }
 
 // TestAuth exercises the full register → confirm → login flow.

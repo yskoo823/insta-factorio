@@ -1,0 +1,2 @@
+TRUNCATE sessions;
+ALTER TABLE sessions ADD COLUMN name TEXT NOT NULL;

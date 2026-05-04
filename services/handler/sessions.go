@@ -10,10 +10,13 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/google/uuid"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 )
+
+var newSessionID = uuid.NewString
 
 const (
 	namespace              = "factorio-sessions"
@@ -28,7 +31,8 @@ type createSessionRequest struct {
 }
 
 type createSessionResponse struct {
-	PodName   string `json:"pod_name"`
+	ID        string `json:"id"`
+	Name      string `json:"name"`
 	Namespace string `json:"namespace"`
 	Port      int    `json:"port"`
 }
@@ -38,13 +42,17 @@ func CreateSession(client kubernetes.Interface, gatewayURL, savesBucket string, 
 		workspaceID := r.PathValue("id")
 		userID, _ := UserIDFromContext(r.Context())
 
-		var exists bool
-		db.QueryRowContext(r.Context(),
-			`SELECT EXISTS(SELECT 1 FROM workspaces WHERE id = $1 AND user_id = $2)`,
+		var workspaceName string
+		err := db.QueryRowContext(r.Context(),
+			`SELECT name FROM workspaces WHERE id = $1 AND user_id = $2`,
 			workspaceID, userID,
-		).Scan(&exists)
-		if !exists {
+		).Scan(&workspaceName)
+		if err == sql.ErrNoRows {
 			http.Error(w, "workspace not found", http.StatusNotFound)
+			return
+		}
+		if err != nil {
+			http.Error(w, fmt.Sprintf("failed to look up workspace: %v", err), http.StatusInternalServerError)
 			return
 		}
 
@@ -53,16 +61,40 @@ func CreateSession(client kubernetes.Interface, gatewayURL, savesBucket string, 
 			http.Error(w, "invalid request body", http.StatusBadRequest)
 			return
 		}
-		if req.Name == "" {
-			http.Error(w, "name is required", http.StatusBadRequest)
-			return
-		}
 		if req.SaveName == "" {
 			http.Error(w, "save_name is required", http.StatusBadRequest)
 			return
 		}
+		if req.Name == "" {
+			req.Name = workspaceName + "-" + req.SaveName
+		}
 
-		podName := fmt.Sprintf("factorio-session-%s", req.Name)
+		var saveID string
+		err = db.QueryRowContext(r.Context(),
+			`SELECT id FROM saves WHERE workspace_id = $1 AND name = $2`,
+			workspaceID, req.SaveName,
+		).Scan(&saveID)
+		if err == sql.ErrNoRows {
+			http.Error(w, "save not found", http.StatusNotFound)
+			return
+		}
+		if err != nil {
+			http.Error(w, fmt.Sprintf("failed to look up save: %v", err), http.StatusInternalServerError)
+			return
+		}
+
+		var sessionExists bool
+		db.QueryRowContext(r.Context(),
+			`SELECT EXISTS(SELECT 1 FROM sessions WHERE workspace_id = $1 AND save_id = $2)`,
+			workspaceID, saveID,
+		).Scan(&sessionExists)
+		if sessionExists {
+			http.Error(w, "session already exists for this save", http.StatusConflict)
+			return
+		}
+
+		sessionID := newSessionID()
+		podName := fmt.Sprintf("factorio-session-%s", sessionID)
 		pod := buildPod(podName, namespace, req.SaveName, savesBucket, userID, workspaceID)
 
 		start := time.Now()
@@ -97,14 +129,17 @@ func CreateSession(client kubernetes.Interface, gatewayURL, savesBucket string, 
 		totalMs := observeStep("total", start)
 
 		if _, err := db.ExecContext(r.Context(),
-			`INSERT INTO sessions (pod_name, gateway_port, workspace_id) VALUES ($1, $2, $3)`, podName, port, workspaceID,
+			`INSERT INTO sessions (id, name, pod_name, gateway_port, workspace_id, save_id) VALUES ($1, $2, $3, $4, $5, $6)`,
+			sessionID, req.Name, podName, port, workspaceID, saveID,
 		); err != nil {
+			client.CoreV1().Pods(namespace).Delete(context.Background(), podName, metav1.DeleteOptions{})
+			releaseFromGateway(context.Background(), gatewayURL, port)
 			http.Error(w, fmt.Sprintf("failed to record session: %v", err), http.StatusInternalServerError)
 			return
 		}
 
 		slog.Info("session created",
-			"session", req.Name,
+			"session_id", sessionID,
 			"pod", podName,
 			"port", port,
 			"total_ms", totalMs,
@@ -119,7 +154,8 @@ func CreateSession(client kubernetes.Interface, gatewayURL, savesBucket string, 
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)
 		json.NewEncoder(w).Encode(createSessionResponse{
-			PodName:   podName,
+			ID:        sessionID,
+			Name:      req.Name,
 			Namespace: namespace,
 			Port:      port,
 		})
@@ -129,28 +165,36 @@ func CreateSession(client kubernetes.Interface, gatewayURL, savesBucket string, 
 func DeleteSession(client kubernetes.Interface, gatewayURL string, db *sql.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		workspaceID := r.PathValue("id")
+		sessionID := r.PathValue("session_id")
 		userID, _ := UserIDFromContext(r.Context())
-		podName := fmt.Sprintf("factorio-session-%s", r.PathValue("name"))
 
+		var podName string
 		var gatewayPort int
-		db.QueryRowContext(r.Context(),
-			`SELECT s.gateway_port FROM sessions s
+		err := db.QueryRowContext(r.Context(),
+			`SELECT s.pod_name, s.gateway_port FROM sessions s
 			 JOIN workspaces w ON w.id = s.workspace_id
-			 WHERE s.pod_name = $1 AND w.id = $2 AND w.user_id = $3`,
-			podName, workspaceID, userID,
-		).Scan(&gatewayPort)
-		if gatewayPort != 0 {
-			releaseFromGateway(r.Context(), gatewayURL, gatewayPort)
+			 WHERE s.id = $1 AND w.id = $2 AND w.user_id = $3`,
+			sessionID, workspaceID, userID,
+		).Scan(&podName, &gatewayPort)
+		if err == sql.ErrNoRows {
+			http.Error(w, "session not found", http.StatusNotFound)
+			return
 		}
+		if err != nil {
+			http.Error(w, fmt.Sprintf("failed to look up session: %v", err), http.StatusInternalServerError)
+			return
+		}
+
+		releaseFromGateway(r.Context(), gatewayURL, gatewayPort)
 
 		if err := client.CoreV1().Pods(namespace).Delete(r.Context(), podName, metav1.DeleteOptions{}); err != nil {
 			http.Error(w, fmt.Sprintf("failed to delete pod: %v", err), http.StatusInternalServerError)
 			return
 		}
 
-		db.ExecContext(r.Context(), `DELETE FROM sessions WHERE pod_name = $1`, podName)
+		db.ExecContext(r.Context(), `DELETE FROM sessions WHERE id = $1`, sessionID)
 
-		slog.Info("session deleted", "pod", podName, "gateway_port", gatewayPort)
+		slog.Info("session deleted", "session_id", sessionID, "pod", podName, "gateway_port", gatewayPort)
 		w.WriteHeader(http.StatusNoContent)
 	}
 }

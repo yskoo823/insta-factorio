@@ -20,6 +20,15 @@ import (
 )
 
 func TestCreateSession(t *testing.T) {
+	const testWorkspaceID = "workspace-123"
+	const testUserID = "user-123"
+	const testSaveID = "save-123"
+	const fixedSessionID = "11111111-1111-1111-1111-111111111111"
+
+	origNewSessionID := newSessionID
+	newSessionID = func() string { return fixedSessionID }
+	t.Cleanup(func() { newSessionID = origNewSessionID })
+
 	// Capture slog output
 	var logBuf bytes.Buffer
 	orig := slog.Default()
@@ -50,7 +59,7 @@ func TestCreateSession(t *testing.T) {
 		now := metav1.Now()
 		watcher.Modify(&corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:              "factorio-session-test",
+				Name:              "factorio-session-" + fixedSessionID,
 				Namespace:         namespace,
 				CreationTimestamp: metav1.Now(),
 			},
@@ -81,11 +90,8 @@ func TestCreateSession(t *testing.T) {
 		})
 	}()
 
-	const testWorkspaceID = "workspace-123"
-	const testUserID = "user-123"
-
 	body, _ := json.Marshal(map[string]string{
-		"name":      "test",
+		"name":      "my-session",
 		"save_name": "test_world",
 	})
 	req := httptest.NewRequest(http.MethodPost, "/workspaces/"+testWorkspaceID+"/sessions", bytes.NewReader(body))
@@ -99,11 +105,17 @@ func TestCreateSession(t *testing.T) {
 		t.Fatalf("failed to create sqlmock: %v", err)
 	}
 	defer db.Close()
-	mock.ExpectQuery("SELECT EXISTS").
+	mock.ExpectQuery("SELECT name FROM workspaces").
 		WithArgs(testWorkspaceID, testUserID).
-		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
+		WillReturnRows(sqlmock.NewRows([]string{"name"}).AddRow("my-workspace"))
+	mock.ExpectQuery("SELECT id FROM saves").
+		WithArgs(testWorkspaceID, "test_world").
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(testSaveID))
+	mock.ExpectQuery("SELECT EXISTS").
+		WithArgs(testWorkspaceID, testSaveID).
+		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 	mock.ExpectExec("INSERT INTO sessions").
-		WithArgs("factorio-session-test", 30000, testWorkspaceID).
+		WithArgs(fixedSessionID, "my-session", "factorio-session-"+fixedSessionID, 30000, testWorkspaceID, testSaveID).
 		WillReturnResult(sqlmock.NewResult(1, 1))
 
 	CreateSession(fakeClient, gateway.URL, "test-bucket", db)(w, req)
@@ -128,8 +140,8 @@ func TestCreateSession(t *testing.T) {
 	if pod.Namespace != namespace {
 		t.Errorf("expected namespace %q, got %q", namespace, pod.Namespace)
 	}
-	if pod.Name != "factorio-session-test" {
-		t.Errorf("expected pod name %q, got %q", "factorio-session-test", pod.Name)
+	if pod.Name != "factorio-session-" + fixedSessionID {
+		t.Errorf("expected pod name %q, got %q", "factorio-session-" + fixedSessionID, pod.Name)
 	}
 	if pod.Spec.ServiceAccountName != sessionServiceAccount {
 		t.Errorf("expected service account %q, got %q", sessionServiceAccount, pod.Spec.ServiceAccountName)
