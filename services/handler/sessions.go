@@ -130,6 +130,7 @@ func DeleteSession(client kubernetes.Interface, gatewayURL string, db *sql.DB) h
 
 		db.ExecContext(r.Context(), `DELETE FROM sessions WHERE pod_name = $1`, podName)
 
+		slog.Info("session deleted", "pod", podName, "gateway_port", gatewayPort)
 		w.WriteHeader(http.StatusNoContent)
 	}
 }

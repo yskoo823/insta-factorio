@@ -79,6 +79,7 @@ func Register(cognito *cognitoidentityprovider.Client, clientID string, db *sql.
 			return
 		}
 
+		slog.Info("user registered", "email", req.Email)
 		w.WriteHeader(http.StatusCreated)
 	}
 }
@@ -110,6 +111,7 @@ func Confirm(cognito *cognitoidentityprovider.Client, clientID string, db *sql.D
 				http.Error(w, "confirmation code expired", http.StatusBadRequest)
 				return
 			}
+			slog.Error("cognito ConfirmSignUp failed", "email", req.Email, "error", err)
 			http.Error(w, "confirmation failed", http.StatusInternalServerError)
 			return
 		}
@@ -122,6 +124,7 @@ func Confirm(cognito *cognitoidentityprovider.Client, clientID string, db *sql.D
 			return
 		}
 
+		slog.Info("user confirmed", "email", req.Email)
 		w.WriteHeader(http.StatusNoContent)
 	}
 }
@@ -157,11 +160,13 @@ func Login(cognito *cognitoidentityprovider.Client, clientID string) http.Handle
 				http.Error(w, "email not confirmed", http.StatusForbidden)
 				return
 			}
+			slog.Error("cognito InitiateAuth failed", "email", req.Email, "error", err)
 			http.Error(w, "login failed", http.StatusInternalServerError)
 			return
 		}
 
 		res := out.AuthenticationResult
+		slog.Info("user logged in", "email", req.Email)
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(loginResponse{
 			AccessToken:  aws.ToString(res.AccessToken),
