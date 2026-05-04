@@ -26,13 +26,75 @@ func serverURL() string {
 	return url
 }
 
+// authenticatedUser registers, confirms, and logs in a throwaway user.
+// Registers a t.Cleanup that deletes the user from Cognito on test exit.
+// Returns the access token for use in authenticated requests.
+func authenticatedUser(t *testing.T) string {
+	t.Helper()
+
+	userPoolID := os.Getenv("COGNITO_USER_POOL_ID")
+	if userPoolID == "" {
+		t.Skip("COGNITO_USER_POOL_ID not set")
+	}
+
+	email := fmt.Sprintf("integ-test-%d@example.com", time.Now().UnixMilli())
+	password := "TestPass123!"
+
+	cfg, err := awsconfig.LoadDefaultConfig(context.Background())
+	if err != nil {
+		t.Fatalf("failed to load AWS config: %v", err)
+	}
+	admin := cognitoidentityprovider.NewFromConfig(cfg)
+
+	t.Cleanup(func() {
+		admin.AdminDeleteUser(context.Background(), &cognitoidentityprovider.AdminDeleteUserInput{
+			UserPoolId: aws.String(userPoolID),
+			Username:   aws.String(email),
+		})
+	})
+
+	resp := post(t, "/auth/register", map[string]string{"email": email, "password": password})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("register failed: %d", resp.StatusCode)
+	}
+
+	if _, err := admin.AdminConfirmSignUp(context.Background(), &cognitoidentityprovider.AdminConfirmSignUpInput{
+		UserPoolId: aws.String(userPoolID),
+		Username:   aws.String(email),
+	}); err != nil {
+		t.Fatalf("admin confirm failed: %v", err)
+	}
+
+	resp = post(t, "/auth/login", map[string]string{"email": email, "password": password})
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("login failed: %d: %s", resp.StatusCode, body)
+	}
+	var loginResult struct {
+		AccessToken string `json:"access_token"`
+	}
+	json.NewDecoder(resp.Body).Decode(&loginResult)
+	if loginResult.AccessToken == "" {
+		t.Fatal("login returned empty access_token")
+	}
+	return loginResult.AccessToken
+}
+
 func TestCreateSession(t *testing.T) {
+	token := authenticatedUser(t)
+
 	body, _ := json.Marshal(map[string]string{
 		"name":      "integ-test",
 		"save_name": "test_world",
 	})
 
-	resp, err := http.Post(serverURL()+"/sessions", "application/json", bytes.NewReader(body))
+	req, _ := http.NewRequest(http.MethodPost, serverURL()+"/sessions", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+token)
+
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("request failed: %v", err)
 	}
@@ -62,7 +124,8 @@ func TestCreateSession(t *testing.T) {
 	t.Logf("session created: pod=%s port=%d", result.PodName, result.Port)
 
 	// cleanup
-	req, _ := http.NewRequest(http.MethodDelete, fmt.Sprintf("%s/sessions/integ-test", serverURL()), nil)
+	req, _ = http.NewRequest(http.MethodDelete, fmt.Sprintf("%s/sessions/integ-test", serverURL()), nil)
+	req.Header.Set("Authorization", "Bearer "+token)
 	http.DefaultClient.Do(req)
 }
 
@@ -70,8 +133,7 @@ func TestCreateSession(t *testing.T) {
 //
 // Email confirmation is bypassed via AdminConfirmSignUp so the test is
 // self-contained. To test the /auth/confirm endpoint's happy path with a real
-// code, set COGNITO_CONFIRM_CODE in the environment (useful for one-off manual
-// verification).
+// code, set COGNITO_CONFIRM_CODE in the environment.
 //
 // Requires: COGNITO_USER_POOL_ID (from `terraform output -raw cognito_user_pool_id`
 // in the persistent stack).
@@ -129,7 +191,6 @@ func TestAuth(t *testing.T) {
 	t.Run("confirm", func(t *testing.T) {
 		code := os.Getenv("COGNITO_CONFIRM_CODE")
 		if code == "" {
-			// Bypass email by confirming via admin API so the rest of the test can proceed
 			if _, err := admin.AdminConfirmSignUp(context.Background(), &cognitoidentityprovider.AdminConfirmSignUpInput{
 				UserPoolId: aws.String(userPoolID),
 				Username:   aws.String(email),

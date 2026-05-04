@@ -402,6 +402,10 @@ resource "kubernetes_deployment" "insta_factorio" {
             name  = "COGNITO_CLIENT_ID"
             value = data.terraform_remote_state.persistent.outputs.cognito_client_id
           }
+          env {
+            name  = "COGNITO_USER_POOL_ID"
+            value = data.terraform_remote_state.persistent.outputs.cognito_user_pool_id
+          }
         }
       }
     }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"log/slog"
 	"net/http"
@@ -44,6 +45,11 @@ func main() {
 		log.Fatal("COGNITO_CLIENT_ID env var is required")
 	}
 
+	cognitoUserPoolID := os.Getenv("COGNITO_USER_POOL_ID")
+	if cognitoUserPoolID == "" {
+		log.Fatal("COGNITO_USER_POOL_ID env var is required")
+	}
+
 	database, err := db.Open(databaseURL)
 	if err != nil {
 		log.Fatalf("failed to open database: %v", err)
@@ -56,12 +62,20 @@ func main() {
 	}
 	cognitoClient := cognitoidentityprovider.NewFromConfig(awsCfg)
 
+	jwksURL := fmt.Sprintf("https://cognito-idp.us-west-2.amazonaws.com/%s/.well-known/jwks.json", cognitoUserPoolID)
+	keyfunc, err := handler.FetchJWKS(jwksURL)
+	if err != nil {
+		log.Fatalf("failed to fetch JWKS: %v", err)
+	}
+	auth := handler.RequireAuth(keyfunc, cognitoUserPoolID, database)
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /auth/register", handler.Register(cognitoClient, cognitoClientID, database))
 	mux.HandleFunc("POST /auth/confirm", handler.Confirm(cognitoClient, cognitoClientID, database))
 	mux.HandleFunc("POST /auth/login", handler.Login(cognitoClient, cognitoClientID))
-	mux.HandleFunc("POST /sessions", handler.CreateSession(client, gatewayURL, savesBucket, database))
-	mux.HandleFunc("DELETE /sessions/{name}", handler.DeleteSession(client, gatewayURL, database))
+	mux.Handle("DELETE /users/{id}", auth(handler.DeleteUser(cognitoClient, cognitoUserPoolID, database)))
+	mux.Handle("POST /sessions", auth(handler.CreateSession(client, gatewayURL, savesBucket, database)))
+	mux.Handle("DELETE /sessions/{name}", auth(handler.DeleteSession(client, gatewayURL, database)))
 	mux.Handle("GET /metrics", promhttp.Handler())
 
 	log.Println("listening on :8080")

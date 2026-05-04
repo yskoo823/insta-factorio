@@ -129,6 +129,40 @@ func Confirm(cognito *cognitoidentityprovider.Client, clientID string, db *sql.D
 	}
 }
 
+func DeleteUser(cognito *cognitoidentityprovider.Client, userPoolID string, db *sql.DB) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+
+		callerID, _ := UserIDFromContext(r.Context())
+		if callerID != id {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+
+		var cognitoSub, email string
+		if err := db.QueryRowContext(r.Context(),
+			`SELECT cognito_sub, email FROM users WHERE id = $1`, id,
+		).Scan(&cognitoSub, &email); err != nil {
+			http.Error(w, "user not found", http.StatusNotFound)
+			return
+		}
+
+		if _, err := cognito.AdminDeleteUser(r.Context(), &cognitoidentityprovider.AdminDeleteUserInput{
+			UserPoolId: aws.String(userPoolID),
+			Username:   aws.String(email),
+		}); err != nil {
+			slog.Error("cognito AdminDeleteUser failed", "email", email, "error", err)
+			http.Error(w, "failed to delete user", http.StatusInternalServerError)
+			return
+		}
+
+		db.ExecContext(r.Context(), `DELETE FROM users WHERE id = $1`, id)
+
+		slog.Info("user deleted", "email", email)
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
 func Login(cognito *cognitoidentityprovider.Client, clientID string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req loginRequest
