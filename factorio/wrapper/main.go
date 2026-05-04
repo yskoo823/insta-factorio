@@ -29,6 +29,7 @@ const (
 
 func main() {
 	savesBucket := os.Getenv("SAVES_BUCKET")
+	workspaceName := os.Getenv("WORKSPACE_NAME")
 	saveName := os.Getenv("SAVE_NAME")
 	region := os.Getenv("AWS_REGION")
 	if region == "" {
@@ -44,12 +45,14 @@ func main() {
 	}
 	s3Client := s3.NewFromConfig(cfg)
 
+	saveKey := workspaceName + "/" + saveName + ".zip"
+
 	t := time.Now()
-	if err := downloadSave(s3Client, savesBucket, saveName); err != nil {
+	if err := downloadSave(s3Client, savesBucket, saveKey); err != nil {
 		slog.Error("failed to download save", "err", err)
 		os.Exit(1)
 	}
-	slog.Info("save downloaded", "save", saveName, "download_ms", time.Since(t).Milliseconds())
+	slog.Info("save downloaded", "key", saveKey, "download_ms", time.Since(t).Milliseconds())
 
 	t = time.Now()
 	cmd := exec.Command(
@@ -104,15 +107,14 @@ func main() {
 	}
 
 	t = time.Now()
-	if err := uploadSave(s3Client, savesBucket, saveName); err != nil {
+	if err := uploadSave(s3Client, savesBucket, saveKey); err != nil {
 		slog.Error("failed to upload save", "err", err)
 		os.Exit(1)
 	}
-	slog.Info("save uploaded", "save", saveName, "upload_ms", time.Since(t).Milliseconds())
+	slog.Info("save uploaded", "key", saveKey, "upload_ms", time.Since(t).Milliseconds())
 }
 
-func downloadSave(client *s3.Client, bucket, saveName string) error {
-	key := saveName + ".zip"
+func downloadSave(client *s3.Client, bucket, key string) error {
 	resp, err := client.GetObject(context.Background(), &s3.GetObjectInput{
 		Bucket: &bucket,
 		Key:    &key,
@@ -132,14 +134,13 @@ func downloadSave(client *s3.Client, bucket, saveName string) error {
 	return err
 }
 
-func uploadSave(client *s3.Client, bucket, saveName string) error {
+func uploadSave(client *s3.Client, bucket, key string) error {
 	f, err := os.Open("/factorio/saves/save.zip")
 	if err != nil {
 		return err
 	}
 	defer f.Close()
 
-	key := saveName + ".zip"
 	_, err = client.PutObject(context.Background(), &s3.PutObjectInput{
 		Bucket: &bucket,
 		Key:    &key,

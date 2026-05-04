@@ -38,12 +38,11 @@ func CreateSession(client kubernetes.Interface, gatewayURL, savesBucket string, 
 		workspaceID := r.PathValue("id")
 		userID, _ := UserIDFromContext(r.Context())
 
-		var exists bool
-		db.QueryRowContext(r.Context(),
-			`SELECT EXISTS(SELECT 1 FROM workspaces WHERE id = $1 AND user_id = $2)`,
+		var workspaceName string
+		if err := db.QueryRowContext(r.Context(),
+			`SELECT name FROM workspaces WHERE id = $1 AND user_id = $2`,
 			workspaceID, userID,
-		).Scan(&exists)
-		if !exists {
+		).Scan(&workspaceName); err != nil {
 			http.Error(w, "workspace not found", http.StatusNotFound)
 			return
 		}
@@ -63,7 +62,7 @@ func CreateSession(client kubernetes.Interface, gatewayURL, savesBucket string, 
 		}
 
 		podName := fmt.Sprintf("factorio-session-%s", req.Name)
-		pod := buildPod(podName, namespace, req.SaveName, savesBucket)
+		pod := buildPod(podName, namespace, req.SaveName, savesBucket, workspaceName)
 
 		start := time.Now()
 
@@ -197,7 +196,7 @@ func releaseFromGateway(ctx context.Context, gatewayURL string, port int) {
 	resp.Body.Close()
 }
 
-func buildPod(name, namespace, saveName, savesBucket string) *corev1.Pod {
+func buildPod(name, namespace, saveName, savesBucket, workspaceName string) *corev1.Pod {
 	gracePeriod := int64(120)
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -219,6 +218,7 @@ func buildPod(name, namespace, saveName, savesBucket string) *corev1.Pod {
 					Command:         []string{"/factorio-session-wrapper"},
 					Env: []corev1.EnvVar{
 						{Name: "SAVES_BUCKET", Value: savesBucket},
+						{Name: "WORKSPACE_NAME", Value: workspaceName},
 						{Name: "SAVE_NAME", Value: saveName},
 						{Name: "AWS_REGION", Value: "us-west-2"},
 						{Name: "POD_NAME", ValueFrom: &corev1.EnvVarSource{
