@@ -29,7 +29,8 @@ const (
 
 func main() {
 	savesBucket := os.Getenv("SAVES_BUCKET")
-	workspaceName := os.Getenv("WORKSPACE_NAME")
+	userID := os.Getenv("USER_ID")
+	workspaceID := os.Getenv("WORKSPACE_ID")
 	saveName := os.Getenv("SAVE_NAME")
 	region := os.Getenv("AWS_REGION")
 	if region == "" {
@@ -45,7 +46,7 @@ func main() {
 	}
 	s3Client := s3.NewFromConfig(cfg)
 
-	saveKey := workspaceName + "/" + saveName + ".zip"
+	saveKey := userID + "/" + workspaceID + "/" + saveName + ".zip"
 
 	t := time.Now()
 	if err := downloadSave(s3Client, savesBucket, saveKey); err != nil {

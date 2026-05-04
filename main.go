@@ -10,6 +10,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/cognitoidentityprovider"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/yunseong/insta-factorio/db"
 	"github.com/yunseong/insta-factorio/k8s"
@@ -61,6 +62,7 @@ func main() {
 		log.Fatalf("failed to load AWS config: %v", err)
 	}
 	cognitoClient := cognitoidentityprovider.NewFromConfig(awsCfg)
+	s3Client := s3.NewFromConfig(awsCfg)
 
 	jwksURL := fmt.Sprintf("https://cognito-idp.us-west-2.amazonaws.com/%s/.well-known/jwks.json", cognitoUserPoolID)
 	keyfunc, err := handler.FetchJWKS(jwksURL)
@@ -77,6 +79,8 @@ func main() {
 	mux.Handle("POST /workspaces", auth(handler.CreateWorkspace(database)))
 	mux.Handle("GET /workspaces", auth(handler.ListWorkspaces(database)))
 	mux.Handle("DELETE /workspaces/{id}", auth(handler.DeleteWorkspace(database)))
+	mux.Handle("POST /workspaces/{id}/saves", auth(handler.UploadSave(s3Client, savesBucket, database)))
+	mux.Handle("GET /workspaces/{id}/saves", auth(handler.ListSaves(s3Client, savesBucket, database)))
 	mux.Handle("POST /workspaces/{id}/sessions", auth(handler.CreateSession(client, gatewayURL, savesBucket, database)))
 	mux.Handle("GET /workspaces/{id}/sessions", auth(handler.ListSessions(database)))
 	mux.Handle("DELETE /workspaces/{id}/sessions/{name}", auth(handler.DeleteSession(client, gatewayURL, database)))

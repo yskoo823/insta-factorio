@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"os"
 	"testing"
@@ -90,6 +91,9 @@ func TestCreateSession(t *testing.T) {
 	t.Cleanup(func() {
 		authDo(t, token, http.MethodDelete, "/workspaces/"+workspaceID, nil)
 	})
+
+	// Upload a minimal save file
+	uploadSave(t, token, workspaceID, "test_world")
 
 	// Create session
 	req := authDo(t, token, http.MethodPost, "/workspaces/"+workspaceID+"/sessions",
@@ -289,4 +293,40 @@ func createWorkspace(t *testing.T, token, name string) string {
 		t.Fatal("create workspace returned empty id")
 	}
 	return result.ID
+}
+
+// uploadSave uploads factorio/assets/test_world.zip as the named save.
+func uploadSave(t *testing.T, token, workspaceID, saveName string) {
+	t.Helper()
+
+	f, err := os.Open("factorio/assets/test_world.zip")
+	if err != nil {
+		t.Fatalf("open test_world.zip: %v", err)
+	}
+	defer f.Close()
+
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	mw.WriteField("name", saveName)
+	fw, err := mw.CreateFormFile("file", saveName+".zip")
+	if err != nil {
+		t.Fatalf("create form file: %v", err)
+	}
+	if _, err := io.Copy(fw, f); err != nil {
+		t.Fatalf("copy save file: %v", err)
+	}
+	mw.Close()
+
+	req, _ := http.NewRequest(http.MethodPost, serverURL()+"/workspaces/"+workspaceID+"/saves", &body)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("upload save failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("upload save expected 201, got %d: %s", resp.StatusCode, b)
+	}
 }

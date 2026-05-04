@@ -99,9 +99,9 @@ func TestCreateSession(t *testing.T) {
 		t.Fatalf("failed to create sqlmock: %v", err)
 	}
 	defer db.Close()
-	mock.ExpectQuery("SELECT name FROM workspaces").
+	mock.ExpectQuery("SELECT EXISTS").
 		WithArgs(testWorkspaceID, testUserID).
-		WillReturnRows(sqlmock.NewRows([]string{"name"}).AddRow("test-workspace"))
+		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
 	mock.ExpectExec("INSERT INTO sessions").
 		WithArgs("factorio-session-test", 30000, testWorkspaceID).
 		WillReturnResult(sqlmock.NewResult(1, 1))
@@ -141,7 +141,7 @@ func TestCreateSession(t *testing.T) {
 	for _, e := range pod.Spec.Containers[0].Env {
 		envNames[e.Name] = true
 	}
-	for _, name := range []string{"POD_NAME", "POD_NAMESPACE", "SAVES_BUCKET", "WORKSPACE_NAME", "SAVE_NAME"} {
+	for _, name := range []string{"POD_NAME", "POD_NAMESPACE", "SAVES_BUCKET", "USER_ID", "WORKSPACE_ID", "SAVE_NAME"} {
 		if !envNames[name] {
 			t.Errorf("expected container env %q", name)
 		}
