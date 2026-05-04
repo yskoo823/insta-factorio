@@ -181,6 +181,8 @@ resource "helm_release" "prometheus" {
     name  = "grafana.sidecar.datasources.defaultDatasourceEnabled"
     value = "false"
   }
+
+  depends_on = [aws_eks_access_policy_association.terraform_role]
 }
 
 resource "kubernetes_config_map" "grafana_datasource_prometheus" {
@@ -248,18 +250,24 @@ resource "helm_release" "loki" {
     name  = "grafana.sidecar.datasources.enabled"
     value = "false"
   }
+
+  depends_on = [aws_eks_access_policy_association.terraform_role]
 }
 
 resource "kubernetes_namespace" "factorio_sessions" {
   metadata {
     name = "factorio-sessions"
   }
+
+  depends_on = [aws_eks_access_policy_association.terraform_role]
 }
 
 resource "kubernetes_namespace" "insta_factorio" {
   metadata {
     name = "insta-factorio"
   }
+
+  depends_on = [aws_eks_access_policy_association.terraform_role]
 }
 
 resource "kubernetes_service_account" "insta_factorio" {
@@ -461,6 +469,8 @@ resource "kubernetes_namespace" "insta_factorio_gateway" {
   metadata {
     name = "insta-factorio-gateway"
   }
+
+  depends_on = [aws_eks_access_policy_association.terraform_role]
 }
 
 resource "kubernetes_daemonset" "eip_associate" {
