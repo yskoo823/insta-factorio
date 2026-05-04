@@ -85,24 +85,20 @@ func authenticatedUser(t *testing.T) string {
 func TestCreateSession(t *testing.T) {
 	token := authenticatedUser(t)
 
-	body, _ := json.Marshal(map[string]string{
-		"name":      "integ-test",
-		"save_name": "test_world",
+	// Create workspace
+	workspaceID := createWorkspace(t, token, "integ-test")
+	t.Cleanup(func() {
+		authDo(t, token, http.MethodDelete, "/workspaces/"+workspaceID, nil)
 	})
 
-	req, _ := http.NewRequest(http.MethodPost, serverURL()+"/sessions", bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+token)
+	// Create session
+	req := authDo(t, token, http.MethodPost, "/workspaces/"+workspaceID+"/sessions",
+		map[string]string{"name": "integ-test", "save_name": "test_world"})
+	defer req.Body.Close()
 
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatalf("request failed: %v", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusCreated {
-		body, _ := io.ReadAll(resp.Body)
-		t.Fatalf("expected 201, got %d: %s", resp.StatusCode, body)
+	if req.StatusCode != http.StatusCreated {
+		body, _ := io.ReadAll(req.Body)
+		t.Fatalf("expected 201, got %d: %s", req.StatusCode, body)
 	}
 
 	var result struct {
@@ -110,7 +106,7 @@ func TestCreateSession(t *testing.T) {
 		Namespace string `json:"namespace"`
 		Port      int    `json:"port"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+	if err := json.NewDecoder(req.Body).Decode(&result); err != nil {
 		t.Fatalf("failed to decode response: %v", err)
 	}
 
@@ -123,10 +119,8 @@ func TestCreateSession(t *testing.T) {
 
 	t.Logf("session created: pod=%s port=%d", result.PodName, result.Port)
 
-	// cleanup
-	req, _ = http.NewRequest(http.MethodDelete, fmt.Sprintf("%s/sessions/integ-test", serverURL()), nil)
-	req.Header.Set("Authorization", "Bearer "+token)
-	http.DefaultClient.Do(req)
+	// cleanup session
+	authDo(t, token, http.MethodDelete, "/workspaces/"+workspaceID+"/sessions/integ-test", nil)
 }
 
 // TestAuth exercises the full register → confirm → login flow.
@@ -258,4 +252,41 @@ func post(t *testing.T, path string, body map[string]string) *http.Response {
 		t.Fatalf("POST %s failed: %v", path, err)
 	}
 	return resp
+}
+
+// authDo performs an authenticated request. body may be nil for methods with no payload.
+func authDo(t *testing.T, token, method, path string, body map[string]string) *http.Response {
+	t.Helper()
+	var req *http.Request
+	if body != nil {
+		b, _ := json.Marshal(body)
+		req, _ = http.NewRequest(method, serverURL()+path, bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+	} else {
+		req, _ = http.NewRequest(method, serverURL()+path, nil)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("%s %s failed: %v", method, path, err)
+	}
+	return resp
+}
+
+func createWorkspace(t *testing.T, token, name string) string {
+	t.Helper()
+	resp := authDo(t, token, http.MethodPost, "/workspaces", map[string]string{"name": name})
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("create workspace failed: %d: %s", resp.StatusCode, body)
+	}
+	var result struct {
+		ID string `json:"id"`
+	}
+	json.NewDecoder(resp.Body).Decode(&result)
+	if result.ID == "" {
+		t.Fatal("create workspace returned empty id")
+	}
+	return result.ID
 }

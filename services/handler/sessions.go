@@ -35,6 +35,19 @@ type createSessionResponse struct {
 
 func CreateSession(client kubernetes.Interface, gatewayURL, savesBucket string, db *sql.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		workspaceID := r.PathValue("id")
+		userID, _ := UserIDFromContext(r.Context())
+
+		var exists bool
+		db.QueryRowContext(r.Context(),
+			`SELECT EXISTS(SELECT 1 FROM workspaces WHERE id = $1 AND user_id = $2)`,
+			workspaceID, userID,
+		).Scan(&exists)
+		if !exists {
+			http.Error(w, "workspace not found", http.StatusNotFound)
+			return
+		}
+
 		var req createSessionRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, "invalid request body", http.StatusBadRequest)
@@ -84,7 +97,7 @@ func CreateSession(client kubernetes.Interface, gatewayURL, savesBucket string, 
 		totalMs := observeStep("total", start)
 
 		if _, err := db.ExecContext(r.Context(),
-			`INSERT INTO sessions (pod_name, gateway_port) VALUES ($1, $2)`, podName, port,
+			`INSERT INTO sessions (pod_name, gateway_port, workspace_id) VALUES ($1, $2, $3)`, podName, port, workspaceID,
 		); err != nil {
 			http.Error(w, fmt.Sprintf("failed to record session: %v", err), http.StatusInternalServerError)
 			return
@@ -115,10 +128,17 @@ func CreateSession(client kubernetes.Interface, gatewayURL, savesBucket string, 
 
 func DeleteSession(client kubernetes.Interface, gatewayURL string, db *sql.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		workspaceID := r.PathValue("id")
+		userID, _ := UserIDFromContext(r.Context())
 		podName := fmt.Sprintf("factorio-session-%s", r.PathValue("name"))
 
 		var gatewayPort int
-		db.QueryRowContext(r.Context(), `SELECT gateway_port FROM sessions WHERE pod_name = $1`, podName).Scan(&gatewayPort)
+		db.QueryRowContext(r.Context(),
+			`SELECT s.gateway_port FROM sessions s
+			 JOIN workspaces w ON w.id = s.workspace_id
+			 WHERE s.pod_name = $1 AND w.id = $2 AND w.user_id = $3`,
+			podName, workspaceID, userID,
+		).Scan(&gatewayPort)
 		if gatewayPort != 0 {
 			releaseFromGateway(r.Context(), gatewayURL, gatewayPort)
 		}

@@ -2,6 +2,7 @@ package handler
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"log/slog"
 	"net/http"
@@ -80,12 +81,17 @@ func TestCreateSession(t *testing.T) {
 		})
 	}()
 
+	const testWorkspaceID = "workspace-123"
+	const testUserID = "user-123"
+
 	body, _ := json.Marshal(map[string]string{
 		"name":      "test",
 		"save_name": "test_world",
 	})
-	req := httptest.NewRequest(http.MethodPost, "/sessions", bytes.NewReader(body))
+	req := httptest.NewRequest(http.MethodPost, "/workspaces/"+testWorkspaceID+"/sessions", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
+	req.SetPathValue("id", testWorkspaceID)
+	req = req.WithContext(WithUserID(context.Background(), testUserID))
 	w := httptest.NewRecorder()
 
 	db, mock, err := sqlmock.New()
@@ -93,8 +99,11 @@ func TestCreateSession(t *testing.T) {
 		t.Fatalf("failed to create sqlmock: %v", err)
 	}
 	defer db.Close()
+	mock.ExpectQuery("SELECT EXISTS").
+		WithArgs(testWorkspaceID, testUserID).
+		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
 	mock.ExpectExec("INSERT INTO sessions").
-		WithArgs("factorio-session-test", 30000).
+		WithArgs("factorio-session-test", 30000, testWorkspaceID).
 		WillReturnResult(sqlmock.NewResult(1, 1))
 
 	CreateSession(fakeClient, gateway.URL, "test-bucket", db)(w, req)

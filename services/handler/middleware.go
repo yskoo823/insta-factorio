@@ -19,6 +19,10 @@ func UserIDFromContext(ctx context.Context) (string, bool) {
 	return id, ok
 }
 
+func WithUserID(ctx context.Context, userID string) context.Context {
+	return context.WithValue(ctx, userIDKey, userID)
+}
+
 func RequireAuth(keyfunc jwt.Keyfunc, userPoolID string, db *sql.DB) func(http.Handler) http.Handler {
 	issuer := fmt.Sprintf("https://cognito-idp.us-west-2.amazonaws.com/%s", userPoolID)
 	return func(next http.Handler) http.Handler {
