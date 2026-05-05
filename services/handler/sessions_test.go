@@ -125,10 +125,10 @@ func TestCreateSession(t *testing.T) {
 		WithArgs(StatusCreating, sqlmock.AnyArg(), fixedSessionID).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec("UPDATE sessions").
-		WithArgs(StatusRegistering, sqlmock.AnyArg(), fixedSessionID).
+		WithArgs(StatusStarting, 30000, fixedSessionID).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec("UPDATE sessions").
-		WithArgs(StatusReady, 30000, fixedSessionID).
+		WithArgs(StatusReady, fixedSessionID).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 
 	CreateSession(fakeClient, gateway.URL, "test-bucket", db)(w, req)

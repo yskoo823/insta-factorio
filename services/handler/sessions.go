@@ -134,34 +134,50 @@ func runSessionPipeline(client kubernetes.Interface, gatewayURL, savesBucket str
 	}
 	createPodMs := observeStep("create_pod", start)
 
+	var port int
+	var registerGatewayMs int64
+
+	cleanup := func() {
+		client.CoreV1().Pods(namespace).Delete(context.Background(), podName, metav1.DeleteOptions{})
+		if port != 0 {
+			releaseFromGateway(context.Background(), gatewayURL, port)
+		}
+	}
+
 	t := time.Now()
-	podIP, podTimings, err := waitForPodIP(ctx, client, namespace, podName, t)
-	if err != nil {
-		client.CoreV1().Pods(namespace).Delete(context.Background(), podName, metav1.DeleteOptions{})
-		failSession(ctx, db, sessionID, fmt.Sprintf("pod did not get an IP: %v", err))
-		return
-	}
+	podTimings, err := watchPodToReady(ctx, client, namespace, podName, t, func(podIP string) error {
+		rt := time.Now()
+		p, err := registerWithGateway(ctx, gatewayURL, podIP, podPort)
+		if err != nil {
+			return fmt.Errorf("failed to register with gateway: %w", err)
+		}
+		port = p
+		registerGatewayMs = observeStep("register_with_gateway", rt)
+
+		if _, err := db.ExecContext(ctx,
+			`UPDATE sessions SET status = $1, gateway_port = $2 WHERE id = $3`,
+			StatusStarting, port, sessionID,
+		); err != nil {
+			return fmt.Errorf("failed to record gateway port: %w", err)
+		}
+		sessionEvents.Publish(sessionID, sessionEvent{Status: StatusStarting, Port: &port})
+		return nil
+	})
 	waitForReadyMs := observeStep("wait_for_ready", t)
-
-	updateStatus(ctx, db, sessionID, StatusRegistering, "")
-
-	t = time.Now()
-	port, err := registerWithGateway(ctx, gatewayURL, podIP, podPort)
 	if err != nil {
-		client.CoreV1().Pods(namespace).Delete(context.Background(), podName, metav1.DeleteOptions{})
-		failSession(ctx, db, sessionID, fmt.Sprintf("failed to register with gateway: %v", err))
+		cleanup()
+		failSession(ctx, db, sessionID, err.Error())
 		return
 	}
-	registerGatewayMs := observeStep("register_with_gateway", t)
+
 	totalMs := observeStep("total", start)
 
 	if _, err := db.ExecContext(ctx,
-		`UPDATE sessions SET status = $1, gateway_port = $2 WHERE id = $3`,
-		StatusReady, port, sessionID,
+		`UPDATE sessions SET status = $1 WHERE id = $2`,
+		StatusReady, sessionID,
 	); err != nil {
-		client.CoreV1().Pods(namespace).Delete(context.Background(), podName, metav1.DeleteOptions{})
-		releaseFromGateway(context.Background(), gatewayURL, port)
-		failSession(ctx, db, sessionID, fmt.Sprintf("failed to record session: %v", err))
+		cleanup()
+		failSession(ctx, db, sessionID, fmt.Sprintf("failed to mark ready: %v", err))
 		return
 	}
 	sessionEvents.Publish(sessionID, sessionEvent{Status: StatusReady, Port: &port})

@@ -10,11 +10,11 @@ import (
 )
 
 const (
-	StatusPending     = "pending"
-	StatusCreating    = "creating"
-	StatusRegistering = "registering"
-	StatusReady       = "ready"
-	StatusFailed      = "failed"
+	StatusPending  = "pending"
+	StatusCreating = "creating"
+	StatusStarting = "starting"
+	StatusReady    = "ready"
+	StatusFailed   = "failed"
 )
 
 type sessionEvent struct {

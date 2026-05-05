@@ -60,24 +60,25 @@ func (tr *podTimingTracker) onReadinessKnown() {
 	metrics.CreateSessionDuration.WithLabelValues("readiness").Observe(d.Seconds())
 }
 
-func waitForPodIP(ctx context.Context, client kubernetes.Interface, namespace, name string, waitStart time.Time) (string, podTimings, error) {
+func watchPodToReady(ctx context.Context, client kubernetes.Interface, namespace, name string, waitStart time.Time, onIP func(podIP string) error) (podTimings, error) {
 	watcher, err := client.CoreV1().Pods(namespace).Watch(ctx, metav1.ListOptions{
 		FieldSelector: fmt.Sprintf("metadata.name=%s", name),
 	})
 	if err != nil {
-		return "", podTimings{}, err
+		return podTimings{}, err
 	}
 	defer watcher.Stop()
 
 	var tracker podTimingTracker
+	ipNotified := false
 
 	for {
 		select {
 		case <-ctx.Done():
-			return "", podTimings{}, ctx.Err()
+			return tracker.timings, ctx.Err()
 		case event, ok := <-watcher.ResultChan():
 			if !ok {
-				return "", podTimings{}, fmt.Errorf("watch channel closed")
+				return tracker.timings, fmt.Errorf("watch channel closed")
 			}
 			pod, ok := event.Object.(*corev1.Pod)
 			if !ok {
@@ -103,8 +104,15 @@ func waitForPodIP(ctx context.Context, client kubernetes.Interface, namespace, n
 
 			tracker.onReadinessKnown()
 
-			if pod.Status.PodIP != "" && isPodReady(pod) {
-				return pod.Status.PodIP, tracker.timings, nil
+			if !ipNotified && pod.Status.PodIP != "" {
+				ipNotified = true
+				if err := onIP(pod.Status.PodIP); err != nil {
+					return tracker.timings, err
+				}
+			}
+
+			if ipNotified && isPodReady(pod) {
+				return tracker.timings, nil
 			}
 		}
 	}
