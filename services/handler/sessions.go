@@ -135,7 +135,7 @@ func runSessionPipeline(client kubernetes.Interface, gatewayURL, savesBucket str
 	createPodMs := observeStep("create_pod", start)
 
 	t := time.Now()
-	podIP, podTimings, err := waitForPodIP(ctx, client, namespace, podName)
+	podIP, podTimings, err := waitForPodIP(ctx, client, namespace, podName, t)
 	if err != nil {
 		client.CoreV1().Pods(namespace).Delete(context.Background(), podName, metav1.DeleteOptions{})
 		failSession(ctx, db, sessionID, fmt.Sprintf("pod did not get an IP: %v", err))

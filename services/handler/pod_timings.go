@@ -24,12 +24,12 @@ type podTimingTracker struct {
 	containersReadyAt  *time.Time
 }
 
-func (tr *podTimingTracker) onScheduled(createdAt, t time.Time) {
+func (tr *podTimingTracker) onScheduled(waitStart, t time.Time) {
 	if tr.scheduledAt != nil {
 		return
 	}
 	tr.scheduledAt = &t
-	d := t.Sub(createdAt)
+	d := t.Sub(waitStart)
 	tr.timings.scheduledMs = d.Milliseconds()
 	metrics.CreateSessionDuration.WithLabelValues("pod_scheduled").Observe(d.Seconds())
 }
@@ -60,7 +60,7 @@ func (tr *podTimingTracker) onReadinessKnown() {
 	metrics.CreateSessionDuration.WithLabelValues("readiness").Observe(d.Seconds())
 }
 
-func waitForPodIP(ctx context.Context, client kubernetes.Interface, namespace, name string) (string, podTimings, error) {
+func waitForPodIP(ctx context.Context, client kubernetes.Interface, namespace, name string, waitStart time.Time) (string, podTimings, error) {
 	watcher, err := client.CoreV1().Pods(namespace).Watch(ctx, metav1.ListOptions{
 		FieldSelector: fmt.Sprintf("metadata.name=%s", name),
 	})
@@ -89,7 +89,7 @@ func waitForPodIP(ctx context.Context, client kubernetes.Interface, namespace, n
 			for _, c := range pod.Status.Conditions {
 				switch {
 				case c.Type == corev1.PodScheduled && c.Status == corev1.ConditionTrue:
-					tracker.onScheduled(pod.CreationTimestamp.Time, now)
+					tracker.onScheduled(waitStart, now)
 				case string(c.Type) == readinessGateCondition && c.Status == corev1.ConditionTrue:
 					tracker.onServerBound(now)
 				}
