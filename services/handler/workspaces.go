@@ -172,7 +172,7 @@ func ListSessions(db *sql.DB) http.HandlerFunc {
 		}
 
 		rows, err := db.QueryContext(r.Context(),
-			`SELECT id, name, gateway_port, created_at FROM sessions WHERE workspace_id = $1 ORDER BY created_at DESC`,
+			`SELECT id, name, status, error, gateway_port, created_at FROM sessions WHERE workspace_id = $1 ORDER BY created_at DESC`,
 			workspaceID,
 		)
 		if err != nil {
@@ -185,16 +185,25 @@ func ListSessions(db *sql.DB) http.HandlerFunc {
 		type sessionEntry struct {
 			ID          string    `json:"id"`
 			Name        string    `json:"name"`
-			GatewayPort int       `json:"gateway_port"`
+			Status      string    `json:"status"`
+			Error       string    `json:"error,omitempty"`
+			GatewayPort *int      `json:"gateway_port,omitempty"`
 			CreatedAt   time.Time `json:"created_at"`
 		}
 		sessions := []sessionEntry{}
 		for rows.Next() {
 			var s sessionEntry
-			if err := rows.Scan(&s.ID, &s.Name, &s.GatewayPort, &s.CreatedAt); err != nil {
+			var errMsg sql.NullString
+			var port sql.NullInt32
+			if err := rows.Scan(&s.ID, &s.Name, &s.Status, &errMsg, &port, &s.CreatedAt); err != nil {
 				slog.Error("failed to scan session row", "workspace_id", workspaceID, "error", err)
 				http.Error(w, "failed to read sessions", http.StatusInternalServerError)
 				return
+			}
+			s.Error = errMsg.String
+			if port.Valid {
+				p := int(port.Int32)
+				s.GatewayPort = &p
 			}
 			sessions = append(sessions, s)
 		}

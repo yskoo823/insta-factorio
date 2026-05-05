@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -100,16 +102,15 @@ func TestCreateSession(t *testing.T) {
 		map[string]string{"name": "integ-test", "save_name": "test_world"})
 	defer req.Body.Close()
 
-	if req.StatusCode != http.StatusCreated {
+	if req.StatusCode != http.StatusAccepted {
 		body, _ := io.ReadAll(req.Body)
-		t.Fatalf("expected 201, got %d: %s", req.StatusCode, body)
+		t.Fatalf("expected 202, got %d: %s", req.StatusCode, body)
 	}
 
 	var result struct {
-		ID        string `json:"id"`
-		Name      string `json:"name"`
-		Namespace string `json:"namespace"`
-		Port      int    `json:"port"`
+		ID     string `json:"id"`
+		Name   string `json:"name"`
+		Status string `json:"status"`
 	}
 	if err := json.NewDecoder(req.Body).Decode(&result); err != nil {
 		t.Fatalf("failed to decode response: %v", err)
@@ -121,11 +122,22 @@ func TestCreateSession(t *testing.T) {
 	if result.Name == "" {
 		t.Error("expected name in response")
 	}
-	if result.Port == 0 {
-		t.Error("expected port in response")
+	if result.Status != "pending" {
+		t.Errorf("expected status pending, got %q", result.Status)
 	}
 
-	t.Logf("session created: id=%s name=%s port=%d", result.ID, result.Name, result.Port)
+	t.Logf("session accepted: id=%s name=%s", result.ID, result.Name)
+
+	// Stream events until ready or failed.
+	final := streamSessionEvents(t, token, workspaceID, result.ID)
+	if final.Status != "ready" {
+		t.Fatalf("expected ready, got status=%q error=%q", final.Status, final.Error)
+	}
+	if final.Port == nil || *final.Port == 0 {
+		t.Errorf("expected port in final event, got %+v", final)
+	}
+
+	t.Logf("session ready: port=%d", *final.Port)
 
 	// cleanup session
 	authDo(t, token, http.MethodDelete, "/workspaces/"+workspaceID+"/sessions/"+result.ID, nil)
@@ -333,4 +345,55 @@ func uploadSave(t *testing.T, token, workspaceID, saveName string) {
 		b, _ := io.ReadAll(resp.Body)
 		t.Fatalf("upload save expected 201, got %d: %s", resp.StatusCode, b)
 	}
+}
+
+type sessionEventMsg struct {
+	Status string `json:"status"`
+	Error  string `json:"error,omitempty"`
+	Port   *int   `json:"port,omitempty"`
+}
+
+func streamSessionEvents(t *testing.T, token, workspaceID, sessionID string) sessionEventMsg {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet,
+		serverURL()+"/workspaces/"+workspaceID+"/sessions/"+sessionID+"/events", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "text/event-stream")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("events stream failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("events expected 200, got %d: %s", resp.StatusCode, body)
+	}
+
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	var last sessionEventMsg
+	for scanner.Scan() {
+		line := scanner.Text()
+		if !strings.HasPrefix(line, "data: ") {
+			continue
+		}
+		var ev sessionEventMsg
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &ev); err != nil {
+			t.Fatalf("failed to parse event %q: %v", line, err)
+		}
+		last = ev
+		t.Logf("event: status=%s error=%s", ev.Status, ev.Error)
+		if ev.Status == "ready" || ev.Status == "failed" {
+			return ev
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatalf("event stream error: %v", err)
+	}
+	return last
 }

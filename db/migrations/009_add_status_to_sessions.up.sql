@@ -1,0 +1,5 @@
+TRUNCATE sessions;
+ALTER TABLE sessions ADD COLUMN status TEXT NOT NULL;
+ALTER TABLE sessions ADD COLUMN error TEXT;
+ALTER TABLE sessions ALTER COLUMN gateway_port DROP NOT NULL;
+ALTER TABLE sessions ALTER COLUMN gateway_port DROP DEFAULT;

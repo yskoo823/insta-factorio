@@ -18,6 +18,8 @@ import (
 
 var newSessionID = uuid.NewString
 
+var launchPipeline = func(fn func()) { go fn() }
+
 const (
 	namespace              = "factorio-sessions"
 	podPort                = 34197
@@ -31,10 +33,9 @@ type createSessionRequest struct {
 }
 
 type createSessionResponse struct {
-	ID        string `json:"id"`
-	Name      string `json:"name"`
-	Namespace string `json:"namespace"`
-	Port      int    `json:"port"`
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Status string `json:"status"`
 }
 
 func CreateSession(client kubernetes.Interface, gatewayURL, savesBucket string, db *sql.DB) http.HandlerFunc {
@@ -95,71 +96,103 @@ func CreateSession(client kubernetes.Interface, gatewayURL, savesBucket string, 
 
 		sessionID := newSessionID()
 		podName := fmt.Sprintf("factorio-session-%s", sessionID)
-		pod := buildPod(podName, namespace, req.SaveName, savesBucket, userID, workspaceID)
-
-		start := time.Now()
-
-		if _, err := client.CoreV1().Pods(namespace).Create(r.Context(), pod, metav1.CreateOptions{}); err != nil {
-			http.Error(w, fmt.Sprintf("failed to create pod: %v", err), http.StatusInternalServerError)
-			return
-		}
-		createPodMs := observeStep("create_pod", start)
-
-		ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
-		defer cancel()
-
-		t := time.Now()
-		podIP, podTimings, err := waitForPodIP(ctx, client, namespace, podName)
-		if err != nil {
-			client.CoreV1().Pods(namespace).Delete(context.Background(), podName, metav1.DeleteOptions{})
-			http.Error(w, fmt.Sprintf("pod did not get an IP: %v", err), http.StatusInternalServerError)
-			return
-		}
-		waitForReadyMs := observeStep("wait_for_ready", t)
-
-		t = time.Now()
-		port, err := registerWithGateway(ctx, gatewayURL, podIP, podPort)
-		if err != nil {
-			client.CoreV1().Pods(namespace).Delete(context.Background(), podName, metav1.DeleteOptions{})
-			http.Error(w, fmt.Sprintf("failed to register with gateway: %v", err), http.StatusInternalServerError)
-			return
-		}
-		registerGatewayMs := observeStep("register_with_gateway", t)
-
-		totalMs := observeStep("total", start)
 
 		if _, err := db.ExecContext(r.Context(),
-			`INSERT INTO sessions (id, name, pod_name, gateway_port, workspace_id, save_id) VALUES ($1, $2, $3, $4, $5, $6)`,
-			sessionID, req.Name, podName, port, workspaceID, saveID,
+			`INSERT INTO sessions (id, name, pod_name, workspace_id, save_id, status) VALUES ($1, $2, $3, $4, $5, $6)`,
+			sessionID, req.Name, podName, workspaceID, saveID, StatusPending,
 		); err != nil {
-			client.CoreV1().Pods(namespace).Delete(context.Background(), podName, metav1.DeleteOptions{})
-			releaseFromGateway(context.Background(), gatewayURL, port)
 			http.Error(w, fmt.Sprintf("failed to record session: %v", err), http.StatusInternalServerError)
 			return
 		}
 
-		slog.Info("session created",
-			"session_id", sessionID,
-			"pod", podName,
-			"port", port,
-			"total_ms", totalMs,
-			"create_pod_ms", createPodMs,
-			"wait_for_ready_ms", waitForReadyMs,
-			"pod_scheduled_ms", podTimings.scheduledMs,
-			"container_start_ms", podTimings.containerStartMs,
-			"readiness_ms", podTimings.readinessMs,
-			"register_gateway_ms", registerGatewayMs,
-		)
+		launchPipeline(func() {
+			runSessionPipeline(client, gatewayURL, savesBucket, db, sessionID, podName, req.SaveName, userID, workspaceID)
+		})
 
 		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusCreated)
+		w.WriteHeader(http.StatusAccepted)
 		json.NewEncoder(w).Encode(createSessionResponse{
-			ID:        sessionID,
-			Name:      req.Name,
-			Namespace: namespace,
-			Port:      port,
+			ID:     sessionID,
+			Name:   req.Name,
+			Status: StatusPending,
 		})
 	}
+}
+
+func runSessionPipeline(client kubernetes.Interface, gatewayURL, savesBucket string, db *sql.DB, sessionID, podName, saveName, userID, workspaceID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	updateStatus(ctx, db, sessionID, StatusCreating, "")
+
+	pod := buildPod(podName, namespace, saveName, savesBucket, userID, workspaceID)
+
+	start := time.Now()
+	if _, err := client.CoreV1().Pods(namespace).Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+		failSession(ctx, db, sessionID, fmt.Sprintf("failed to create pod: %v", err))
+		return
+	}
+	createPodMs := observeStep("create_pod", start)
+
+	t := time.Now()
+	podIP, podTimings, err := waitForPodIP(ctx, client, namespace, podName)
+	if err != nil {
+		client.CoreV1().Pods(namespace).Delete(context.Background(), podName, metav1.DeleteOptions{})
+		failSession(ctx, db, sessionID, fmt.Sprintf("pod did not get an IP: %v", err))
+		return
+	}
+	waitForReadyMs := observeStep("wait_for_ready", t)
+
+	updateStatus(ctx, db, sessionID, StatusRegistering, "")
+
+	t = time.Now()
+	port, err := registerWithGateway(ctx, gatewayURL, podIP, podPort)
+	if err != nil {
+		client.CoreV1().Pods(namespace).Delete(context.Background(), podName, metav1.DeleteOptions{})
+		failSession(ctx, db, sessionID, fmt.Sprintf("failed to register with gateway: %v", err))
+		return
+	}
+	registerGatewayMs := observeStep("register_with_gateway", t)
+	totalMs := observeStep("total", start)
+
+	if _, err := db.ExecContext(ctx,
+		`UPDATE sessions SET status = $1, gateway_port = $2 WHERE id = $3`,
+		StatusReady, port, sessionID,
+	); err != nil {
+		client.CoreV1().Pods(namespace).Delete(context.Background(), podName, metav1.DeleteOptions{})
+		releaseFromGateway(context.Background(), gatewayURL, port)
+		failSession(ctx, db, sessionID, fmt.Sprintf("failed to record session: %v", err))
+		return
+	}
+	sessionEvents.Publish(sessionID, sessionEvent{Status: StatusReady, Port: &port})
+
+	slog.Info("session created",
+		"session_id", sessionID,
+		"pod", podName,
+		"port", port,
+		"total_ms", totalMs,
+		"create_pod_ms", createPodMs,
+		"wait_for_ready_ms", waitForReadyMs,
+		"pod_scheduled_ms", podTimings.scheduledMs,
+		"container_start_ms", podTimings.containerStartMs,
+		"readiness_ms", podTimings.readinessMs,
+		"register_gateway_ms", registerGatewayMs,
+	)
+}
+
+func updateStatus(ctx context.Context, db *sql.DB, sessionID, status, errMsg string) {
+	if _, err := db.ExecContext(ctx,
+		`UPDATE sessions SET status = $1, error = $2 WHERE id = $3`,
+		status, sql.NullString{String: errMsg, Valid: errMsg != ""}, sessionID,
+	); err != nil {
+		slog.Error("failed to update session status", "session_id", sessionID, "status", status, "error", err)
+	}
+	sessionEvents.Publish(sessionID, sessionEvent{Status: status, Error: errMsg})
+}
+
+func failSession(ctx context.Context, db *sql.DB, sessionID, errMsg string) {
+	slog.Error("session pipeline failed", "session_id", sessionID, "error", errMsg)
+	updateStatus(ctx, db, sessionID, StatusFailed, errMsg)
 }
 
 func DeleteSession(client kubernetes.Interface, gatewayURL string, db *sql.DB) http.HandlerFunc {
@@ -169,7 +202,7 @@ func DeleteSession(client kubernetes.Interface, gatewayURL string, db *sql.DB) h
 		userID, _ := UserIDFromContext(r.Context())
 
 		var podName string
-		var gatewayPort int
+		var gatewayPort sql.NullInt32
 		err := db.QueryRowContext(r.Context(),
 			`SELECT s.pod_name, s.gateway_port FROM sessions s
 			 JOIN workspaces w ON w.id = s.workspace_id
@@ -185,7 +218,9 @@ func DeleteSession(client kubernetes.Interface, gatewayURL string, db *sql.DB) h
 			return
 		}
 
-		releaseFromGateway(r.Context(), gatewayURL, gatewayPort)
+		if gatewayPort.Valid {
+			releaseFromGateway(r.Context(), gatewayURL, int(gatewayPort.Int32))
+		}
 
 		if err := client.CoreV1().Pods(namespace).Delete(r.Context(), podName, metav1.DeleteOptions{}); err != nil {
 			http.Error(w, fmt.Sprintf("failed to delete pod: %v", err), http.StatusInternalServerError)
@@ -194,7 +229,7 @@ func DeleteSession(client kubernetes.Interface, gatewayURL string, db *sql.DB) h
 
 		db.ExecContext(r.Context(), `DELETE FROM sessions WHERE id = $1`, sessionID)
 
-		slog.Info("session deleted", "session_id", sessionID, "pod", podName, "gateway_port", gatewayPort)
+		slog.Info("session deleted", "session_id", sessionID, "pod", podName, "gateway_port", gatewayPort.Int32)
 		w.WriteHeader(http.StatusNoContent)
 	}
 }

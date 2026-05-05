@@ -90,6 +90,7 @@ func main() {
 	mux.Handle("DELETE /workspaces/{id}/saves/{save_id}", auth(handler.DeleteSave(s3Client, savesBucket, database)))
 	mux.Handle("POST /workspaces/{id}/sessions", auth(handler.CreateSession(client, gatewayURL, savesBucket, database)))
 	mux.Handle("GET /workspaces/{id}/sessions", auth(handler.ListSessions(database)))
+	mux.Handle("GET /workspaces/{id}/sessions/{session_id}/events", auth(handler.SessionEvents(database)))
 	mux.Handle("DELETE /workspaces/{id}/sessions/{session_id}", auth(handler.DeleteSession(client, gatewayURL, database)))
 	mux.Handle("GET /metrics", promhttp.Handler())
 

@@ -29,6 +29,10 @@ func TestCreateSession(t *testing.T) {
 	newSessionID = func() string { return fixedSessionID }
 	t.Cleanup(func() { newSessionID = origNewSessionID })
 
+	origLaunchPipeline := launchPipeline
+	launchPipeline = func(fn func()) { fn() }
+	t.Cleanup(func() { launchPipeline = origLaunchPipeline })
+
 	// Capture slog output
 	var logBuf bytes.Buffer
 	orig := slog.Default()
@@ -115,13 +119,22 @@ func TestCreateSession(t *testing.T) {
 		WithArgs(testWorkspaceID, testSaveID).
 		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 	mock.ExpectExec("INSERT INTO sessions").
-		WithArgs(fixedSessionID, "my-session", "factorio-session-"+fixedSessionID, 30000, testWorkspaceID, testSaveID).
+		WithArgs(fixedSessionID, "my-session", "factorio-session-"+fixedSessionID, testWorkspaceID, testSaveID, StatusPending).
 		WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectExec("UPDATE sessions").
+		WithArgs(StatusCreating, sqlmock.AnyArg(), fixedSessionID).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("UPDATE sessions").
+		WithArgs(StatusRegistering, sqlmock.AnyArg(), fixedSessionID).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("UPDATE sessions").
+		WithArgs(StatusReady, 30000, fixedSessionID).
+		WillReturnResult(sqlmock.NewResult(0, 1))
 
 	CreateSession(fakeClient, gateway.URL, "test-bucket", db)(w, req)
 
-	if w.Code != http.StatusCreated {
-		t.Fatalf("expected 201, got %d: %s", w.Code, w.Body.String())
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d: %s", w.Code, w.Body.String())
 	}
 
 	// Verify pod was created with expected values
@@ -168,11 +181,23 @@ func TestCreateSession(t *testing.T) {
 	}
 
 	var resp struct {
-		Port int `json:"port"`
+		ID     string `json:"id"`
+		Name   string `json:"name"`
+		Status string `json:"status"`
 	}
 	json.NewDecoder(w.Body).Decode(&resp)
-	if resp.Port != 30000 {
-		t.Errorf("expected port 30000, got %d", resp.Port)
+	if resp.ID != fixedSessionID {
+		t.Errorf("expected id %q, got %q", fixedSessionID, resp.ID)
+	}
+	if resp.Name != "my-session" {
+		t.Errorf("expected name %q, got %q", "my-session", resp.Name)
+	}
+	if resp.Status != StatusPending {
+		t.Errorf("expected status %q, got %q", StatusPending, resp.Status)
+	}
+
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("unmet sqlmock expectations: %v", err)
 	}
 
 	// Verify structured log fields

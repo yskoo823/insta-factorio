@@ -1,0 +1,4 @@
+ALTER TABLE sessions ALTER COLUMN gateway_port SET DEFAULT 0;
+ALTER TABLE sessions ALTER COLUMN gateway_port SET NOT NULL;
+ALTER TABLE sessions DROP COLUMN error;
+ALTER TABLE sessions DROP COLUMN status;
