@@ -73,7 +73,7 @@ resource "aws_s3_bucket_public_access_block" "saves" {
 
 resource "aws_ecr_repository" "factorio" {
   name                 = "${var.cluster_name}/factorio"
-  image_tag_mutability = "MUTABLE"
+  image_tag_mutability = "IMMUTABLE"
 
   image_scanning_configuration {
     scan_on_push = true

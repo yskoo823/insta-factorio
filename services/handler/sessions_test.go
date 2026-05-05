@@ -19,11 +19,18 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 )
 
-func TestCreateSession(t *testing.T) {
+func TestCreateRun(t *testing.T) {
 	const testWorkspaceID = "workspace-123"
 	const testUserID = "user-123"
 	const testSaveID = "save-123"
+	const testBuildID = "build-123"
+	const testImage = "ACCOUNT_ID.dkr.ecr.us-west-2.amazonaws.com/insta-factorio/factorio:1.1.100"
+	const fixedRunID = "00000000-0000-0000-0000-000000000000"
 	const fixedSessionID = "11111111-1111-1111-1111-111111111111"
+
+	origNewRunID := newRunID
+	newRunID = func() string { return fixedRunID }
+	t.Cleanup(func() { newRunID = origNewRunID })
 
 	origNewSessionID := newSessionID
 	newSessionID = func() string { return fixedSessionID }
@@ -33,13 +40,11 @@ func TestCreateSession(t *testing.T) {
 	launchPipeline = func(fn func()) { fn() }
 	t.Cleanup(func() { launchPipeline = origLaunchPipeline })
 
-	// Capture slog output
 	var logBuf bytes.Buffer
 	orig := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&logBuf, nil)))
 	t.Cleanup(func() { slog.SetDefault(orig) })
 
-	// Record metric counts before
 	metricsBefore := gatherHistogramCounts(t)
 
 	fakeClient := fake.NewSimpleClientset()
@@ -72,9 +77,7 @@ func TestCreateSession(t *testing.T) {
 				ContainerStatuses: []corev1.ContainerStatus{
 					{
 						State: corev1.ContainerState{
-							Running: &corev1.ContainerStateRunning{
-								StartedAt: now,
-							},
+							Running: &corev1.ContainerStateRunning{StartedAt: now},
 						},
 					},
 				},
@@ -94,11 +97,11 @@ func TestCreateSession(t *testing.T) {
 		})
 	}()
 
-	body, _ := json.Marshal(map[string]string{
-		"name":      "my-session",
-		"save_name": "test_world",
+	body, _ := json.Marshal(map[string]any{
+		"saves":  []string{"test_world"},
+		"builds": []string{"factorio:1.1.100"},
 	})
-	req := httptest.NewRequest(http.MethodPost, "/workspaces/"+testWorkspaceID+"/sessions", bytes.NewReader(body))
+	req := httptest.NewRequest(http.MethodPost, "/workspaces/"+testWorkspaceID+"/runs", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.SetPathValue("id", testWorkspaceID)
 	req = req.WithContext(WithUserID(context.Background(), testUserID))
@@ -109,17 +112,21 @@ func TestCreateSession(t *testing.T) {
 		t.Fatalf("failed to create sqlmock: %v", err)
 	}
 	defer db.Close()
+
 	mock.ExpectQuery("SELECT name FROM workspaces").
 		WithArgs(testWorkspaceID, testUserID).
 		WillReturnRows(sqlmock.NewRows([]string{"name"}).AddRow("my-workspace"))
 	mock.ExpectQuery("SELECT id FROM saves").
 		WithArgs(testWorkspaceID, "test_world").
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(testSaveID))
-	mock.ExpectQuery("SELECT EXISTS").
-		WithArgs(testWorkspaceID, testSaveID).
-		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
+	mock.ExpectQuery("SELECT id, image FROM builds").
+		WithArgs("factorio", "1.1.100").
+		WillReturnRows(sqlmock.NewRows([]string{"id", "image"}).AddRow(testBuildID, testImage))
+	mock.ExpectExec("INSERT INTO runs").
+		WithArgs(fixedRunID, testWorkspaceID, sqlmock.AnyArg(), sqlmock.AnyArg()).
+		WillReturnResult(sqlmock.NewResult(1, 1))
 	mock.ExpectExec("INSERT INTO sessions").
-		WithArgs(fixedSessionID, "my-session", "factorio-session-"+fixedSessionID, testWorkspaceID, testSaveID, StatusPending).
+		WithArgs(fixedSessionID, "my-workspace-test_world-factorio:1.1.100", "factorio-session-"+fixedSessionID, testWorkspaceID, testSaveID, fixedRunID, testBuildID, StatusPending).
 		WillReturnResult(sqlmock.NewResult(1, 1))
 	mock.ExpectExec("UPDATE sessions").
 		WithArgs(StatusCreating, sqlmock.AnyArg(), fixedSessionID).
@@ -131,7 +138,7 @@ func TestCreateSession(t *testing.T) {
 		WithArgs(StatusReady, fixedSessionID).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 
-	CreateSession(fakeClient, gateway.URL, "test-bucket", db)(w, req)
+	CreateRun(fakeClient, gateway.URL, "test-bucket", db)(w, req)
 
 	if w.Code != http.StatusAccepted {
 		t.Fatalf("expected 202, got %d: %s", w.Code, w.Body.String())
@@ -153,14 +160,17 @@ func TestCreateSession(t *testing.T) {
 	if pod.Namespace != namespace {
 		t.Errorf("expected namespace %q, got %q", namespace, pod.Namespace)
 	}
-	if pod.Name != "factorio-session-" + fixedSessionID {
-		t.Errorf("expected pod name %q, got %q", "factorio-session-" + fixedSessionID, pod.Name)
+	if pod.Name != "factorio-session-"+fixedSessionID {
+		t.Errorf("expected pod name %q, got %q", "factorio-session-"+fixedSessionID, pod.Name)
 	}
 	if pod.Spec.ServiceAccountName != sessionServiceAccount {
 		t.Errorf("expected service account %q, got %q", sessionServiceAccount, pod.Spec.ServiceAccountName)
 	}
 	if len(pod.Spec.ReadinessGates) != 1 || string(pod.Spec.ReadinessGates[0].ConditionType) != readinessGateCondition {
 		t.Errorf("expected readiness gate %q, got %+v", readinessGateCondition, pod.Spec.ReadinessGates)
+	}
+	if pod.Spec.Containers[0].Image != testImage {
+		t.Errorf("expected image %q, got %q", testImage, pod.Spec.Containers[0].Image)
 	}
 	envNames := map[string]bool{}
 	for _, e := range pod.Spec.Containers[0].Env {
@@ -180,20 +190,25 @@ func TestCreateSession(t *testing.T) {
 		t.Errorf("expected gateway pod_port %d, got %d", podPort, gatewayReq.PodPort)
 	}
 
-	var resp struct {
-		ID     string `json:"id"`
-		Name   string `json:"name"`
-		Status string `json:"status"`
-	}
+	var resp createRunResponse
 	json.NewDecoder(w.Body).Decode(&resp)
-	if resp.ID != fixedSessionID {
-		t.Errorf("expected id %q, got %q", fixedSessionID, resp.ID)
+	if resp.ID != fixedRunID {
+		t.Errorf("expected run id %q, got %q", fixedRunID, resp.ID)
 	}
-	if resp.Name != "my-session" {
-		t.Errorf("expected name %q, got %q", "my-session", resp.Name)
+	if len(resp.Sessions) != 1 {
+		t.Fatalf("expected 1 session, got %d", len(resp.Sessions))
 	}
-	if resp.Status != StatusPending {
-		t.Errorf("expected status %q, got %q", StatusPending, resp.Status)
+	if resp.Sessions[0].ID != fixedSessionID {
+		t.Errorf("expected session id %q, got %q", fixedSessionID, resp.Sessions[0].ID)
+	}
+	if resp.Sessions[0].SaveName != "test_world" {
+		t.Errorf("expected save_name %q, got %q", "test_world", resp.Sessions[0].SaveName)
+	}
+	if resp.Sessions[0].Build != "factorio:1.1.100" {
+		t.Errorf("expected build %q, got %q", "factorio:1.1.100", resp.Sessions[0].Build)
+	}
+	if resp.Sessions[0].Status != StatusPending {
+		t.Errorf("expected status %q, got %q", StatusPending, resp.Sessions[0].Status)
 	}
 
 	if err := mock.ExpectationsWereMet(); err != nil {
