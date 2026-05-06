@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"strings"
 
 	"github.com/google/uuid"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -84,30 +83,26 @@ func CreateRun(client kubernetes.Interface, gatewayURL, savesBucket string, db *
 		}
 
 		type buildInfo struct {
-			id    string
-			image string
+			game    string
+			version string
+			image   string
 		}
 		buildInfos := make(map[string]buildInfo)
-		for _, buildStr := range req.Builds {
-			parts := strings.SplitN(buildStr, ":", 2)
-			if len(parts) != 2 {
-				http.Error(w, fmt.Sprintf("invalid build %q, expected game:version", buildStr), http.StatusBadRequest)
-				return
-			}
-			var id, image string
+		for _, buildID := range req.Builds {
+			var info buildInfo
 			err = db.QueryRowContext(r.Context(),
-				`SELECT id, image FROM builds WHERE game = $1 AND version = $2`,
-				parts[0], parts[1],
-			).Scan(&id, &image)
+				`SELECT game, version, image FROM builds WHERE id = $1`,
+				buildID,
+			).Scan(&info.game, &info.version, &info.image)
 			if err == sql.ErrNoRows {
-				http.Error(w, fmt.Sprintf("build not found: %s", buildStr), http.StatusNotFound)
+				http.Error(w, fmt.Sprintf("build not found: %s", buildID), http.StatusNotFound)
 				return
 			}
 			if err != nil {
 				http.Error(w, fmt.Sprintf("failed to look up build: %v", err), http.StatusInternalServerError)
 				return
 			}
-			buildInfos[buildStr] = buildInfo{id: id, image: image}
+			buildInfos[buildID] = info
 		}
 
 		savesJSON, _ := json.Marshal(req.Saves)
@@ -132,16 +127,17 @@ func CreateRun(client kubernetes.Interface, gatewayURL, savesBucket string, db *
 		var entries []entry
 
 		for _, saveName := range req.Saves {
-			for _, buildStr := range req.Builds {
+			for _, buildID := range req.Builds {
 				sessionID := newSessionID()
 				podName := fmt.Sprintf("factorio-session-%s", sessionID)
+				b := buildInfos[buildID]
+				buildStr := b.game + ":" + b.version
 				name := fmt.Sprintf("%s-%s-%s", workspaceName, saveName, buildStr)
 				saveID := saveIDs[saveName]
-				b := buildInfos[buildStr]
 
 				if _, err := db.ExecContext(r.Context(),
 					`INSERT INTO sessions (id, name, pod_name, workspace_id, save_id, run_id, build_id, status) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-					sessionID, name, podName, workspaceID, saveID, runID, b.id, StatusPending,
+					sessionID, name, podName, workspaceID, saveID, runID, buildID, StatusPending,
 				); err != nil {
 					http.Error(w, fmt.Sprintf("failed to record session: %v", err), http.StatusInternalServerError)
 					return
@@ -176,7 +172,7 @@ func CreateRun(client kubernetes.Interface, gatewayURL, savesBucket string, db *
 type runListItem struct {
 	ID       string              `json:"id"`
 	Saves    []string            `json:"saves"`
-	Builds   []string            `json:"builds"`
+	Builds   []buildEntry        `json:"builds"`
 	Sessions []runSessionSummary `json:"sessions"`
 }
 
@@ -199,8 +195,9 @@ func ListRuns(db *sql.DB) http.HandlerFunc {
 		}
 
 		rows, err := db.QueryContext(r.Context(),
-			`SELECT r.id, r.saves, r.builds,
-			        s.id, sv.name, b.game, b.version, s.status
+			`SELECT r.id, r.saves,
+			        s.id, sv.name, s.status,
+			        b.id, b.game, b.version, b.image, b.created_at
 			 FROM runs r
 			 LEFT JOIN sessions s ON s.run_id = r.id
 			 LEFT JOIN saves sv ON sv.id = s.save_id
@@ -216,29 +213,46 @@ func ListRuns(db *sql.DB) http.HandlerFunc {
 		defer rows.Close()
 
 		runsMap := map[string]*runListItem{}
+		buildsSeenPerRun := map[string]map[string]struct{}{}
 		var order []string
 		for rows.Next() {
 			var runID string
-			var savesJSON, buildsJSON []byte
-			var sessionID, saveName, game, version, status sql.NullString
-			if err := rows.Scan(&runID, &savesJSON, &buildsJSON, &sessionID, &saveName, &game, &version, &status); err != nil {
+			var savesJSON []byte
+			var sessionID, saveName, sessionStatus sql.NullString
+			var buildID, buildGame, buildVersion, buildImage sql.NullString
+			var buildCreatedAt sql.NullTime
+			if err := rows.Scan(
+				&runID, &savesJSON,
+				&sessionID, &saveName, &sessionStatus,
+				&buildID, &buildGame, &buildVersion, &buildImage, &buildCreatedAt,
+			); err != nil {
 				http.Error(w, fmt.Sprintf("failed to scan run: %v", err), http.StatusInternalServerError)
 				return
 			}
 			if _, seen := runsMap[runID]; !seen {
-				var saves, builds []string
+				var saves []string
 				json.Unmarshal(savesJSON, &saves)
-				json.Unmarshal(buildsJSON, &builds)
-				runsMap[runID] = &runListItem{ID: runID, Saves: saves, Builds: builds}
+				runsMap[runID] = &runListItem{ID: runID, Saves: saves}
+				buildsSeenPerRun[runID] = map[string]struct{}{}
 				order = append(order, runID)
 			}
 			if sessionID.Valid {
 				runsMap[runID].Sessions = append(runsMap[runID].Sessions, runSessionSummary{
 					ID:       sessionID.String,
 					SaveName: saveName.String,
-					Build:    game.String + ":" + version.String,
-					Status:   status.String,
+					Build:    buildGame.String + ":" + buildVersion.String,
+					Status:   sessionStatus.String,
 				})
+				if _, seen := buildsSeenPerRun[runID][buildID.String]; !seen {
+					buildsSeenPerRun[runID][buildID.String] = struct{}{}
+					runsMap[runID].Builds = append(runsMap[runID].Builds, buildEntry{
+						ID:        buildID.String,
+						Game:      buildGame.String,
+						Version:   buildVersion.String,
+						Image:     buildImage.String,
+						CreatedAt: buildCreatedAt.Time,
+					})
+				}
 			}
 		}
 

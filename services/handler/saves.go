@@ -198,7 +198,7 @@ func ListSaves(db *sql.DB) http.HandlerFunc {
 		}
 		defer rows.Close()
 
-		saves := []saveEntr y{}
+		saves := []saveEntry{}
 		for rows.Next() {
 			var s saveEntry
 			var version sql.NullString

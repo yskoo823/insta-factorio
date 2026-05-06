@@ -99,7 +99,7 @@ func TestCreateRun(t *testing.T) {
 
 	body, _ := json.Marshal(map[string]any{
 		"saves":  []string{"test_world"},
-		"builds": []string{"factorio:1.1.100"},
+		"builds": []string{testBuildID},
 	})
 	req := httptest.NewRequest(http.MethodPost, "/workspaces/"+testWorkspaceID+"/runs", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
@@ -119,9 +119,9 @@ func TestCreateRun(t *testing.T) {
 	mock.ExpectQuery("SELECT id FROM saves").
 		WithArgs(testWorkspaceID, "test_world").
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(testSaveID))
-	mock.ExpectQuery("SELECT id, image FROM builds").
-		WithArgs("factorio", "1.1.100").
-		WillReturnRows(sqlmock.NewRows([]string{"id", "image"}).AddRow(testBuildID, testImage))
+	mock.ExpectQuery("SELECT game, version, image FROM builds").
+		WithArgs(testBuildID).
+		WillReturnRows(sqlmock.NewRows([]string{"game", "version", "image"}).AddRow("factorio", "1.1.100", testImage))
 	mock.ExpectExec("INSERT INTO runs").
 		WithArgs(fixedRunID, testWorkspaceID, sqlmock.AnyArg(), sqlmock.AnyArg()).
 		WillReturnResult(sqlmock.NewResult(1, 1))
