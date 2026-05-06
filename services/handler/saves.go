@@ -1,10 +1,15 @@
 package handler
 
 import (
+	"archive/zip"
+	"bytes"
 	"database/sql"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
+	"strings"
 	"net/http"
 	"time"
 
@@ -15,6 +20,7 @@ import (
 type saveEntry struct {
 	ID        string    `json:"id"`
 	Name      string    `json:"name"`
+	Version   string    `json:"version,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
 }
 
@@ -51,11 +57,24 @@ func UploadSave(s3Client *s3.Client, savesBucket string, db *sql.DB) http.Handle
 		}
 		defer file.Close()
 
+		data, err := io.ReadAll(file)
+		if err != nil {
+			http.Error(w, "failed to read file", http.StatusBadRequest)
+			return
+		}
+
+		version, err := parseSaveVersion(data)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("failed to parse save version: %v", err), http.StatusBadRequest)
+			return
+		}
+
 		key := fmt.Sprintf("%s/%s/%s.zip", userID, workspaceID, saveName)
 		if _, err := s3Client.PutObject(r.Context(), &s3.PutObjectInput{
-			Bucket: aws.String(savesBucket),
-			Key:    aws.String(key),
-			Body:   file,
+			Bucket:        aws.String(savesBucket),
+			Key:           aws.String(key),
+			Body:          bytes.NewReader(data),
+			ContentLength: aws.Int64(int64(len(data))),
 		}); err != nil {
 			slog.Error("failed to upload save", "workspace_id", workspaceID, "user_id", userID, "name", saveName, "error", err)
 			http.Error(w, "failed to upload save", http.StatusInternalServerError)
@@ -64,21 +83,49 @@ func UploadSave(s3Client *s3.Client, savesBucket string, db *sql.DB) http.Handle
 
 		var save saveEntry
 		if err := db.QueryRowContext(r.Context(),
-			`INSERT INTO saves (workspace_id, name) VALUES ($1, $2)
-			 ON CONFLICT (workspace_id, name) DO UPDATE SET created_at = NOW()
-			 RETURNING id, name, created_at`,
-			workspaceID, saveName,
-		).Scan(&save.ID, &save.Name, &save.CreatedAt); err != nil {
+			`INSERT INTO saves (workspace_id, name, version) VALUES ($1, $2, $3)
+			 ON CONFLICT (workspace_id, name) DO UPDATE SET created_at = NOW(), version = EXCLUDED.version
+			 RETURNING id, name, version, created_at`,
+			workspaceID, saveName, version,
+		).Scan(&save.ID, &save.Name, &save.Version, &save.CreatedAt); err != nil {
 			slog.Error("failed to record save", "workspace_id", workspaceID, "user_id", userID, "name", saveName, "error", err)
 			http.Error(w, "failed to record save", http.StatusInternalServerError)
 			return
 		}
 
-		slog.Info("save uploaded", "save_id", save.ID, "workspace_id", workspaceID, "user_id", userID, "name", saveName, "key", key)
+		slog.Info("save uploaded", "save_id", save.ID, "workspace_id", workspaceID, "user_id", userID, "name", saveName, "version", version, "key", key)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)
 		json.NewEncoder(w).Encode(save)
 	}
+}
+
+func parseSaveVersion(data []byte) (string, error) {
+	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		return "", fmt.Errorf("not a valid zip: %w", err)
+	}
+	for _, f := range zr.File {
+		if strings.HasSuffix(f.Name, "/level-init.dat") {
+			rc, err := f.Open()
+			if err != nil {
+				return "", fmt.Errorf("failed to open level.dat: %w", err)
+			}
+			defer rc.Close()
+			var major, minor, patch uint16
+			if err := binary.Read(rc, binary.LittleEndian, &major); err != nil {
+				return "", fmt.Errorf("failed to read major version: %w", err)
+			}
+			if err := binary.Read(rc, binary.LittleEndian, &minor); err != nil {
+				return "", fmt.Errorf("failed to read minor version: %w", err)
+			}
+			if err := binary.Read(rc, binary.LittleEndian, &patch); err != nil {
+				return "", fmt.Errorf("failed to read patch version: %w", err)
+			}
+			return fmt.Sprintf("%d.%d.%d", major, minor, patch), nil
+		}
+	}
+	return "", fmt.Errorf("level-init.dat not found in save")
 }
 
 func DeleteSave(s3Client *s3.Client, savesBucket string, db *sql.DB) http.HandlerFunc {
@@ -141,7 +188,7 @@ func ListSaves(db *sql.DB) http.HandlerFunc {
 		}
 
 		rows, err := db.QueryContext(r.Context(),
-			`SELECT id, name, created_at FROM saves WHERE workspace_id = $1 ORDER BY created_at DESC`,
+			`SELECT id, name, version, created_at FROM saves WHERE workspace_id = $1 ORDER BY created_at DESC`,
 			workspaceID,
 		)
 		if err != nil {
@@ -151,14 +198,16 @@ func ListSaves(db *sql.DB) http.HandlerFunc {
 		}
 		defer rows.Close()
 
-		saves := []saveEntry{}
+		saves := []saveEntr y{}
 		for rows.Next() {
 			var s saveEntry
-			if err := rows.Scan(&s.ID, &s.Name, &s.CreatedAt); err != nil {
+			var version sql.NullString
+			if err := rows.Scan(&s.ID, &s.Name, &version, &s.CreatedAt); err != nil {
 				slog.Error("failed to scan save row", "workspace_id", workspaceID, "user_id", userID, "error", err)
 				http.Error(w, "failed to read saves", http.StatusInternalServerError)
 				return
 			}
+			s.Version = version.String
 			saves = append(saves, s)
 		}
 
