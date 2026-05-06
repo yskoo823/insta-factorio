@@ -12,6 +12,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -85,7 +86,13 @@ func authenticatedUser(t *testing.T) string {
 	return loginResult.AccessToken
 }
 
-func TestCreateSession(t *testing.T) {
+type sessionEventMsg struct {
+	Status string `json:"status"`
+	Error  string `json:"error,omitempty"`
+	Port   *int   `json:"port,omitempty"`
+}
+
+func TestCreateRun(t *testing.T) {
 	token := authenticatedUser(t)
 
 	// Create workspace
@@ -97,9 +104,24 @@ func TestCreateSession(t *testing.T) {
 	// Upload a minimal save file
 	uploadSave(t, token, workspaceID, "test_world")
 
-	// Create session
-	req := authDo(t, token, http.MethodPost, "/workspaces/"+workspaceID+"/sessions",
-		map[string]string{"name": "integ-test", "save_name": "test_world"})
+	builds := getBuilds(t, token)
+
+	build, ok := findBuild(builds, "factorio", "2.0.76")
+	if !ok {
+		t.Fatalf("missing build factorio:2.0.76")
+	}
+
+	buildID := build.ID
+
+	// Create run
+	req := authDo(t, token, http.MethodPost, "/workspaces/"+workspaceID+"/runs",
+		struct {
+			Saves  []string `json:"saves"`
+			Builds []string `json:"builds"`
+		}{
+			Saves:  []string{"test_world"},
+			Builds: []string{buildID},
+		})
 	defer req.Body.Close()
 
 	if req.StatusCode != http.StatusAccepted {
@@ -107,11 +129,18 @@ func TestCreateSession(t *testing.T) {
 		t.Fatalf("expected 202, got %d: %s", req.StatusCode, body)
 	}
 
-	var result struct {
-		ID     string `json:"id"`
-		Name   string `json:"name"`
-		Status string `json:"status"`
+	type runSessionSummary struct {
+		ID       string `json:"id"`
+		SaveName string `json:"save_name"`
+		Build    string `json:"build"`
+		Status   string `json:"status"`
 	}
+
+	var result struct {
+		ID       string              `json:"id"`
+		Sessions []runSessionSummary `json:"sessions"`
+	}
+
 	if err := json.NewDecoder(req.Body).Decode(&result); err != nil {
 		t.Fatalf("failed to decode response: %v", err)
 	}
@@ -119,28 +148,61 @@ func TestCreateSession(t *testing.T) {
 	if result.ID == "" {
 		t.Error("expected id in response")
 	}
-	if result.Name == "" {
-		t.Error("expected name in response")
+	if len(result.Sessions) != 1 {
+		t.Errorf("expected 1 session in response, got %d", len(result.Sessions))
 	}
-	if result.Status != "pending" {
-		t.Errorf("expected status pending, got %q", result.Status)
+	if result.Sessions[0].SaveName != "test_world" {
+		t.Errorf("expected save_name 'test_world', got %s", result.Sessions[0].SaveName)
+	}
+	if result.Sessions[0].Build != "factorio:2.0.76" {
+		t.Errorf("expected build 'factorio:2.0.76', got %s", result.Sessions[0].Build)
+	}
+	if result.Sessions[0].Status != "pending" {
+		t.Errorf("expected status 'pending', got %s", result.Sessions[0].Status)
 	}
 
-	t.Logf("session accepted: id=%s name=%s", result.ID, result.Name)
+	t.Logf("run accepted: id=%s", result.ID)
 
 	// Stream events until ready or failed.
-	final := streamSessionEvents(t, token, workspaceID, result.ID)
-	if final.Status != "ready" {
-		t.Fatalf("expected ready, got status=%q error=%q", final.Status, final.Error)
-	}
-	if final.Port == nil || *final.Port == 0 {
-		t.Errorf("expected port in final event, got %+v", final)
-	}
+	events := streamSessionEvents(t, token, workspaceID, result.Sessions[0].ID)
 
-	t.Logf("session ready: port=%d", *final.Port)
+	assertSessionEventStatuses(t, events)
 
 	// cleanup session
-	authDo(t, token, http.MethodDelete, "/workspaces/"+workspaceID+"/sessions/"+result.ID, nil)
+	authDo(t, token, http.MethodDelete, "/workspaces/"+workspaceID+"/runs/"+result.ID, nil)
+}
+
+func assertSessionEventStatuses(t *testing.T, events []sessionEventMsg) {
+	t.Helper()
+
+	expectedOrder := []string{"pending", "creating", "starting", "ready"}
+	startingIndex := slices.Index(expectedOrder, "starting")
+
+	if len(events) == 0 {
+		t.Fatal("expected at least one event")
+	}
+
+	lastIndex := -1
+	for _, ev := range events {
+		index := slices.Index(expectedOrder, ev.Status)
+		if index == -1 {
+			t.Fatalf("unexpected status %q in events: %+v", ev.Status, events)
+		}
+		if index < lastIndex {
+			t.Fatalf("statuses out of order: %+v", events)
+		}
+
+		if index >= startingIndex && ev.Port == nil {
+			t.Fatalf("expected port for status %q, got nil; events: %+v", ev.Status, events)
+		}
+
+		lastIndex = index
+	}
+
+	final := events[len(events)-1]
+	if final.Status != "ready" {
+		t.Fatalf("expected final status ready, got status=%q error=%q", final.Status, final.Error)
+	}
 }
 
 // TestAuth exercises the full register → confirm → login flow.
@@ -275,12 +337,19 @@ func post(t *testing.T, path string, body map[string]string) *http.Response {
 }
 
 // authDo performs an authenticated request. body may be nil for methods with no payload.
-func authDo(t *testing.T, token, method, path string, body map[string]string) *http.Response {
+func authDo(t *testing.T, token, method, path string, body any) *http.Response {
 	t.Helper()
 	var req *http.Request
 	if body != nil {
-		b, _ := json.Marshal(body)
-		req, _ = http.NewRequest(method, serverURL()+path, bytes.NewReader(b))
+		b, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("marshal request body: %v", err)
+		}
+
+		req, err = http.NewRequest(method, serverURL()+path, bytes.NewReader(b))
+		if err != nil {
+			t.Fatalf("create request: %v", err)
+		}
 		req.Header.Set("Content-Type", "application/json")
 	} else {
 		req, _ = http.NewRequest(method, serverURL()+path, nil)
@@ -347,13 +416,49 @@ func uploadSave(t *testing.T, token, workspaceID, saveName string) {
 	}
 }
 
-type sessionEventMsg struct {
-	Status string `json:"status"`
-	Error  string `json:"error,omitempty"`
-	Port   *int   `json:"port,omitempty"`
+type buildEntry struct {
+	ID        string    `json:"id"`
+	Game      string    `json:"game"`
+	Version   string    `json:"version"`
+	Image     string    `json:"image"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
-func streamSessionEvents(t *testing.T, token, workspaceID, sessionID string) sessionEventMsg {
+func getBuilds(t *testing.T, token string) []buildEntry {
+	t.Helper()
+
+	req, _ := http.NewRequest(http.MethodGet, serverURL()+"/builds", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET /builds failed: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("events expected 200, got %d: %s", resp.StatusCode, body)
+	}
+
+	var builds []buildEntry
+	if err := json.NewDecoder(resp.Body).Decode(&builds); err != nil {
+		t.Fatalf("decode GET /builds response: %v", err)
+	}
+	return builds
+}
+
+func findBuild(builds []buildEntry, game, version string) (buildEntry, bool) {
+	for _, b := range builds {
+		if b.Game == game && b.Version == version {
+			return b, true
+		}
+	}
+	return buildEntry{}, false
+}
+
+func streamSessionEvents(t *testing.T, token, workspaceID, sessionID string) []sessionEventMsg {
 	t.Helper()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
@@ -376,7 +481,7 @@ func streamSessionEvents(t *testing.T, token, workspaceID, sessionID string) ses
 
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	var last sessionEventMsg
+	var events []sessionEventMsg
 	for scanner.Scan() {
 		line := scanner.Text()
 		if !strings.HasPrefix(line, "data: ") {
@@ -386,14 +491,20 @@ func streamSessionEvents(t *testing.T, token, workspaceID, sessionID string) ses
 		if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &ev); err != nil {
 			t.Fatalf("failed to parse event %q: %v", line, err)
 		}
-		last = ev
-		t.Logf("event: status=%s error=%s", ev.Status, ev.Error)
+		events = append(events, ev)
+
+		port := "<nil>"
+		if ev.Port != nil {
+			port = fmt.Sprintf("%d", *ev.Port)
+		}
+		t.Logf("event: status=%s error=%s port=%s", ev.Status, ev.Error, port)
+
 		if ev.Status == "ready" || ev.Status == "failed" {
-			return ev
+			return events
 		}
 	}
 	if err := scanner.Err(); err != nil {
 		t.Fatalf("event stream error: %v", err)
 	}
-	return last
+	return events
 }
