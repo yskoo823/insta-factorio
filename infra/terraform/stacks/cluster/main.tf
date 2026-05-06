@@ -500,15 +500,15 @@ resource "kubernetes_service" "insta_factorio" {
 }
 
 resource "null_resource" "service_monitor" {
-  triggers = {
-    manifest = filesha256("${path.module}/service-monitor.yaml")
-  }
+    triggers = {
+      manifest = filesha256("${path.module}/service-monitor.yaml")
+    }
 
-  provisioner "local-exec" {
-    command = "kubectl apply -f ${path.module}/service-monitor.yaml"
-  }
+    provisioner "local-exec" {
+      command = "aws eks update-kubeconfig --name insta-factorio --region us-west-2 --profile terraform && kubectl apply -f ${path.module}/service-monitor.yaml"
+    }
 
-  depends_on = [helm_release.prometheus]
+    depends_on = [helm_release.prometheus]
 }
 
 resource "kubernetes_config_map" "grafana_dashboard_create_session" {
