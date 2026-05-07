@@ -20,10 +20,11 @@ type createRunRequest struct {
 }
 
 type runSessionSummary struct {
-	ID       string `json:"id"`
-	SaveName string `json:"save_name"`
-	Build    string `json:"build"`
-	Status   string `json:"status"`
+	ID          string `json:"id"`
+	SaveName    string `json:"save_name"`
+	Build       string `json:"build"`
+	Status      string `json:"status"`
+	GatewayPort string `json:"gateway_port,omitempty"`
 }
 
 type createRunResponse struct {
@@ -196,7 +197,7 @@ func ListRuns(db *sql.DB) http.HandlerFunc {
 
 		rows, err := db.QueryContext(r.Context(),
 			`SELECT r.id, r.saves,
-			        s.id, sv.name, s.status,
+			        s.id, sv.name, s.status, s.gateway_port,
 			        b.id, b.game, b.version, b.image, b.created_at
 			 FROM runs r
 			 LEFT JOIN sessions s ON s.run_id = r.id
@@ -218,12 +219,12 @@ func ListRuns(db *sql.DB) http.HandlerFunc {
 		for rows.Next() {
 			var runID string
 			var savesJSON []byte
-			var sessionID, saveName, sessionStatus sql.NullString
+			var sessionID, saveName, sessionStatus, sessionPort sql.NullString
 			var buildID, buildGame, buildVersion, buildImage sql.NullString
 			var buildCreatedAt sql.NullTime
 			if err := rows.Scan(
 				&runID, &savesJSON,
-				&sessionID, &saveName, &sessionStatus,
+				&sessionID, &saveName, &sessionStatus, &sessionPort,
 				&buildID, &buildGame, &buildVersion, &buildImage, &buildCreatedAt,
 			); err != nil {
 				http.Error(w, fmt.Sprintf("failed to scan run: %v", err), http.StatusInternalServerError)
@@ -238,10 +239,11 @@ func ListRuns(db *sql.DB) http.HandlerFunc {
 			}
 			if sessionID.Valid {
 				runsMap[runID].Sessions = append(runsMap[runID].Sessions, runSessionSummary{
-					ID:       sessionID.String,
-					SaveName: saveName.String,
-					Build:    buildGame.String + ":" + buildVersion.String,
-					Status:   sessionStatus.String,
+					ID:          sessionID.String,
+					SaveName:    saveName.String,
+					Build:       buildGame.String + ":" + buildVersion.String,
+					Status:      sessionStatus.String,
+					GatewayPort: sessionPort.String,
 				})
 				if _, seen := buildsSeenPerRun[runID][buildID.String]; !seen {
 					buildsSeenPerRun[runID][buildID.String] = struct{}{}
