@@ -89,6 +89,7 @@ func main() {
 	mux.Handle("GET /workspaces/{id}/saves", auth(handler.ListSaves(database)))
 	mux.Handle("DELETE /workspaces/{id}/saves/{save_id}", auth(handler.DeleteSave(s3Client, savesBucket, database)))
 	mux.Handle("GET /builds", auth(handler.ListBuilds(database)))
+	mux.Handle("GET /mods/portal/{name}", auth(handler.GetModInfo()))
 	mux.Handle("POST /workspaces/{id}/runs", auth(handler.CreateRun(client, gatewayURL, savesBucket, database)))
 	mux.Handle("GET /workspaces/{id}/runs", auth(handler.ListRuns(database)))
 	mux.Handle("DELETE /workspaces/{id}/runs/{run_id}", auth(handler.DeleteRun(client, gatewayURL, database)))
