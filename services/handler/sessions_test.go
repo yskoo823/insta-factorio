@@ -24,7 +24,7 @@ func TestCreateRun(t *testing.T) {
 	const testUserID = "user-123"
 	const testSaveID = "save-123"
 	const testBuildID = "build-123"
-	const testImage = "ACCOUNT_ID.dkr.ecr.us-west-2.amazonaws.com/insta-factorio/factorio:1.1.100"
+	const testImage = "123456789012.dkr.ecr.us-west-2.amazonaws.com/insta-factorio/factorio:1.1.100"
 	const fixedRunID = "00000000-0000-0000-0000-000000000000"
 	const fixedSessionID = "11111111-1111-1111-1111-111111111111"
 

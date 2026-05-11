@@ -8,8 +8,8 @@ terraform {
     }
   }
 
+  # bucket is provided via -backend-config=backend.hcl (see backend.hcl.example)
   backend "s3" {
-    bucket       = "insta-factorio-terraform-state-ACCOUNT_ID"
     key          = "persistent/terraform.tfstate"
     region       = "us-west-2"
     use_lockfile = true

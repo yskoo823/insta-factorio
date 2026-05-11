@@ -57,25 +57,30 @@ func main() {
 		log.Fatal("CORS_ALLOWED_ORIGINS env var is required")
 	}
 
+	awsRegion := os.Getenv("AWS_REGION")
+	if awsRegion == "" {
+		awsRegion = "us-west-2"
+	}
+
 	database, err := db.Open(databaseURL)
 	if err != nil {
 		log.Fatalf("failed to open database: %v", err)
 	}
 	defer database.Close()
 
-	awsCfg, err := config.LoadDefaultConfig(context.Background(), config.WithRegion("us-west-2"))
+	awsCfg, err := config.LoadDefaultConfig(context.Background(), config.WithRegion(awsRegion))
 	if err != nil {
 		log.Fatalf("failed to load AWS config: %v", err)
 	}
 	cognitoClient := cognitoidentityprovider.NewFromConfig(awsCfg)
 	s3Client := s3.NewFromConfig(awsCfg)
 
-	jwksURL := fmt.Sprintf("https://cognito-idp.us-west-2.amazonaws.com/%s/.well-known/jwks.json", cognitoUserPoolID)
+	jwksURL := fmt.Sprintf("https://cognito-idp.%s.amazonaws.com/%s/.well-known/jwks.json", awsRegion, cognitoUserPoolID)
 	keyfunc, err := handler.FetchJWKS(jwksURL)
 	if err != nil {
 		log.Fatalf("failed to fetch JWKS: %v", err)
 	}
-	auth := handler.RequireAuth(keyfunc, cognitoUserPoolID, database)
+	auth := handler.RequireAuth(keyfunc, cognitoUserPoolID, awsRegion, database)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /auth/register", handler.Register(cognitoClient, cognitoClientID, database))

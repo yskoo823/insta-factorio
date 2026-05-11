@@ -50,3 +50,8 @@ variable "cors_allowed_origins" {
   default     = "https://insta-factorio.com,https://www.insta-factorio.com,http://localhost:3000"
 }
 
+variable "persistent_state_bucket" {
+  description = "S3 bucket holding the persistent stack's Terraform state (used for remote state lookup)"
+  type        = string
+}
+

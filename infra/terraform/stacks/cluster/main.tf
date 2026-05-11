@@ -8,10 +8,10 @@ locals {
 data "terraform_remote_state" "persistent" {
   backend = "s3"
   config = {
-    bucket       = "insta-factorio-terraform-state-ACCOUNT_ID"
-    key          = "persistent/terraform.tfstate"
-    region       = "us-west-2"
-    profile      = "terraform"
+    bucket  = var.persistent_state_bucket
+    key     = "persistent/terraform.tfstate"
+    region  = var.region
+    profile = "terraform"
   }
 }
 
@@ -428,6 +428,16 @@ resource "kubernetes_daemonset" "image_puller" {
   }
 }
 
+resource "kubernetes_secret" "database_url" {
+  metadata {
+    name      = "insta-factorio-db"
+    namespace = kubernetes_namespace.insta_factorio.metadata[0].name
+  }
+  data = {
+    DATABASE_URL = data.terraform_remote_state.persistent.outputs.database_url
+  }
+}
+
 resource "kubernetes_deployment" "insta_factorio" {
   metadata {
     name      = "insta-factorio"
@@ -460,8 +470,13 @@ resource "kubernetes_deployment" "insta_factorio" {
             value = data.terraform_remote_state.persistent.outputs.saves_bucket
           }
           env {
-            name  = "DATABASE_URL"
-            value = data.terraform_remote_state.persistent.outputs.database_url
+            name = "DATABASE_URL"
+            value_from {
+              secret_key_ref {
+                name = kubernetes_secret.database_url.metadata[0].name
+                key  = "DATABASE_URL"
+              }
+            }
           }
           env {
             name  = "COGNITO_CLIENT_ID"

@@ -54,8 +54,8 @@ func CORS(allowedOrigins []string) func(http.Handler) http.Handler {
 	}
 }
 
-func RequireAuth(keyfunc jwt.Keyfunc, userPoolID string, db *sql.DB) func(http.Handler) http.Handler {
-	issuer := fmt.Sprintf("https://cognito-idp.us-west-2.amazonaws.com/%s", userPoolID)
+func RequireAuth(keyfunc jwt.Keyfunc, userPoolID, region string, db *sql.DB) func(http.Handler) http.Handler {
+	issuer := fmt.Sprintf("https://cognito-idp.%s.amazonaws.com/%s", region, userPoolID)
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			authHeader := r.Header.Get("Authorization")
